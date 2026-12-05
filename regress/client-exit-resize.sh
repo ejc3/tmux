@@ -35,21 +35,28 @@ if client == 0:
     os.execvp(tmux[0], tmux + ["attach"])
 os.set_blocking(master, False)
 
-# Wait until the server has handled the resize the client sends when it
-# attaches.
-for i in range(200):
-    try:
-        os.read(master, 65536)
-    except OSError:
-        pass
-    out = subprocess.run(tmux + ["show", "-gv", "@resized"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-    if out.strip() == b"1":
-        break
-    time.sleep(0.05)
-else:
-    print("the client did not attach")
+# Wait until the client is attached, then resize it and wait until the server
+# has handled that (client-resized fires only when the size changes, not for
+# the size the client sends again when it attaches).
+def wait(what, test):
+    for i in range(200):
+        try:
+            os.read(master, 65536)
+        except OSError:
+            pass
+        if test():
+            return
+        time.sleep(0.05)
+    print(what)
     sys.exit(1)
+def show(*args):
+    return subprocess.run(tmux + list(args), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL).stdout.strip()
+wait("the client did not attach", lambda: show("lsc", "-F", "x") != b"")
+size(master, 21, 60, 8, 16)
+os.kill(client, signal.SIGWINCH)
+wait("the client was not resized",
+    lambda: show("show", "-gv", "@resized") == b"1")
 
 # SIGTERM is sent before SIGWINCH, so the client handles it first whether
 # it handles pending signals in signal number order or in the order sent.

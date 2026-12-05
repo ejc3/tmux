@@ -6032,6 +6032,9 @@ window_copy_write_line(struct window_mode_entry *wme,
 	int				 flags;
 #endif
 
+	/* A screen of 1 row has no row 1 (window_copy_scroll_down). */
+	if (py >= screen_size_y(s))
+		return;
 	screen_write_cursormove(ctx, 0, py, 0);
 
 	ft = format_create_defaults(NULL, NULL, NULL, NULL, wp);

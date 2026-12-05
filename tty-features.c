@@ -755,7 +755,6 @@ tty_default_features(struct client *c, const char *name, u_int version)
 			      "focus,"
 			      "hyperlinks,"
 			      "imagescroll,"
-			      "margins,"
 			      "notify,"
 			      "overline,"
 			      "sixel,"

@@ -2017,7 +2017,7 @@ screen_write_clearendofline(struct screen_write_ctx *ctx, u_int bg)
 {
 	struct screen			*s = ctx->s;
 	struct grid_line		*gl;
-	u_int				 sx = screen_size_x(s), x, end;
+	u_int				 sx = screen_size_x(s);
 	struct screen_write_citem	*ci = ctx->item;
 
 	if (s->cx == 0) {
@@ -2043,15 +2043,11 @@ screen_write_clearendofline(struct screen_write_ctx *ctx, u_int bg)
 	image_redraw_area(ctx, s->cx, s->cy, sx - s->cx, 1);
 #endif
 
-	/* All of a character the cursor is inside goes. */
-	x = s->cx;
-	if (grid_view_splits(s->grid, x, s->cy))
-		grid_view_get_extent(s->grid, s->cx, s->cy, &x, &end);
 	screen_write_clear_padding(ctx, s->cx);
-	screen_write_clear(s, x, s->cy, sx - x, 1, bg);
+	screen_write_clear(s, s->cx, s->cy, sx - s->cx, 1, bg);
 
-	ci->x = x;
-	ci->used = sx - x;
+	ci->x = s->cx;
+	ci->used = sx - s->cx;
 	ci->type = CLEAR;
 	ci->bg = bg;
 	screen_write_collect_insert(ctx, ci, s->cy);
@@ -2062,7 +2058,7 @@ void
 screen_write_clearstartofline(struct screen_write_ctx *ctx, u_int bg)
 {
 	struct screen			 *s = ctx->s;
-	u_int				 sx = screen_size_x(s), start, end;
+	u_int				 sx = screen_size_x(s);
 	struct screen_write_citem	*ci = ctx->item;
 
 	if (s->cx >= sx - 1) {
@@ -2074,15 +2070,11 @@ screen_write_clearstartofline(struct screen_write_ctx *ctx, u_int bg)
 	image_redraw_area(ctx, 0, s->cy, s->cx + 1, 1);
 #endif
 
-	/* All of a character the cursor is inside goes. */
-	end = s->cx + 1;
-	if (grid_view_splits(s->grid, end, s->cy))
-		grid_view_get_extent(s->grid, end, s->cy, &start, &end);
 	screen_write_clear_padding(ctx, s->cx + 1);
-	screen_write_clear(s, 0, s->cy, end, 1, bg);
+	screen_write_clear(s, 0, s->cy, s->cx + 1, 1, bg);
 
 	ci->x = 0;
-	ci->used = end;
+	ci->used = s->cx + 1;
 	ci->type = CLEAR;
 	ci->bg = bg;
 	screen_write_collect_insert(ctx, ci, s->cy);

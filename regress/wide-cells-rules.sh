@@ -122,7 +122,7 @@ $TMUX capturep -p -S - | grep -q "^$(printf 'ab\344\275\240\345\245\275cd')\$" |
 	fail "history after 1 column: $($TMUX capturep -p -S - | head -3)"
 
 # A tab survives a reflow narrower than it, and an edit inside it moves
-# its cells as before.
+# its cells as before (the tab becomes spaces, as upstream's tmux does).
 for x in 5 7 1; do
 	run 30x3 'x\ty'
 	$TMUX resize-window -x $x \; resize-window -x 30 || exit 1
@@ -130,7 +130,7 @@ for x in 5 7 1; do
 		fail "tab after $x columns: $($TMUX capturep -p | head -1 | cat -A)"
 done
 run 20x3 'a\tb\033[1;8H\033[@'
-[ "$($TMUX capturep -p | head -1 | cat -A)" = 'a^I b$' ] ||
+[ "$($TMUX capturep -p | head -1 | cat -A)" = 'a        b$' ] ||
 	fail "ICH in a tab: $($TMUX capturep -p | head -1 | cat -A)"
 
 # On a terminal, a character overhanging a row is drawn as blanks inside the
@@ -160,11 +160,16 @@ for coa in on off; do
 	$OUTER kill-server
 done
 
-# A skin tone or regional indicator does not make a character in the last
-# column wide: there is no room.
+# A skin tone or regional indicator that makes a character in the last
+# column wide moves it to the next line, with nothing outside the line; a
+# narrower reflow keeps it there.
+F=$(printf '\360\237\207\272\360\237\207\270' | cat -v)
 run 10x3 'aaaaaaaaa\360\237\207\272\360\237\207\270'
+[ "$(row 0)" = aaaaaaaaa ] && [ "$(row 1)" = "$F" ] && [ "$(cursor)" = 2,1 ] ||
+	fail "flag in the last column: '$(row 0)' '$(row 1)' cursor $(cursor)"
 $TMUX resize-window -x 5 || exit 1
-[ "$(cursor)" = 5,0 ] || fail "flag in the last column: cursor $(cursor)"
+[ "$(row 1)" = "$F" ] && [ "$(cursor)" = 2,1 ] ||
+	fail "flag in the last column, 5 wide: '$(row 1)' cursor $(cursor)"
 
 # Reflow counts a character's width once: 20 CJK characters fill 40
 # columns, and a line ending before a character too wide for the row's end
