@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Exercise screen-redraw.c bidirectional-isolate handling. When the client is
 # UTF-8 and its terminal has the Bidi capability, each drawn span is wrapped in
 # directional isolate characters (U+2066 .. U+2069) so a bidi terminal does not
@@ -30,66 +32,35 @@ fail() {
 	exit 1
 }
 
-# Wait until the inner server has gone round its loop and what it drew has
-# reached the outer pane: the capture is unchanged for 0.15 seconds.
-wait_settled() {
-	$TMUX2 display -p x >/dev/null || exit 1
-	_i=0
-	_last=
-	_same=0
-	while [ $_i -lt 100 ]; do
-		_sum=$($TMUX capturep -p | cksum)
-		if [ "$_sum" = "$_last" ]; then
-			_same=$((_same + 1))
-			[ $_same -ge 3 ] && return
-		else
-			_same=0
-			_last=$_sum
-		fi
-		_i=$((_i + 1))
-		sleep 0.05
-	done
-	fail "outer pane did not settle"
-}
-
 compare() {
-	wait_settled
-	$TMUX capturep -p >$TMP || exit 1
 	if [ -n "$GENERATE" ]; then
-		cp $TMP "$RESULTS/$1.result" || exit 1
+		sleep 1
+		$TMUX capturep -p >"$TMP" || exit 1
+		cp "$TMP" "$RESULTS/$1.result" || exit 1
 		echo "generated $1"
 	else
-		cmp -s $TMP "$RESULTS/$1.result" || \
-			fail "scene $1 differs from $RESULTS/$1.result"
+		wait_until capture_matches_file "$RESULTS/$1.result" "$TMP" $TMUX capturep -p ||
+		    fail "scene $1 differs from $RESULTS/$1.result"
 	fi
 }
 
 wait_for_pane() {
-	_i=0
-	while [ $_i -lt 100 ]; do
+	i=0
+	while [ $i -lt 50 ]; do
 		case "$($TMUX2 capturep -p -t "$1")" in
 		*"$2"*) return ;;
 		esac
-		_i=$((_i + 1))
-		sleep 0.05
+		i=$((i + 1))
+		sleep 0.1
 	done
 	fail "pane $1 did not contain: $2"
 }
 
 attach_scene() {
 	# Start with a fresh outer screen and attach only after the complete
-	# scene exists, so it receives one initial redraw. The new client has
-	# settled once its terminal has answered tmux's queries.
-	_old=$($TMUX2 lsc -F '#{client_pid}' 2>/dev/null)
+	# scene exists, so it receives one initial redraw.
 	$TMUX respawnp -k "$TMUX2 attach" || exit 1
-	_i=0
-	until [ "$($TMUX2 lsc -F '#{client_pid} #{client_termtype}' 2>/dev/null |
-	    awk -v old="$_old" '$1 != old && NF > 1' | wc -l)" -eq 1 ] &&
-	    [ "$($TMUX2 lsc 2>/dev/null | wc -l)" -eq 1 ]; do
-		_i=$((_i + 1))
-		[ $_i -lt 400 ] || fail "client did not attach"
-		sleep 0.05
-	done
+	sleep 1
 }
 
 new_scene() {

@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Tests of buffer mode (window-buffer.c) as driven by choose-buffer: that the
 # -f filter removes buffers that do not match (by name and by content), that
 # a filter matching nothing falls back to showing everything, that -O and -r
@@ -17,7 +19,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMP=$(mktemp -d) || exit 1
+TMP=$(test_tmpdir) || exit 1
 TMUX_TMPDIR="$TMP"
 export TMUX_TMPDIR
 TMUX="$TEST_TMUX -LtestA$$ -f/dev/null"
@@ -25,8 +27,8 @@ TMUX2="$TEST_TMUX -LtestB$$ -f/dev/null"
 
 cleanup()
 {
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
+	stop_server $TMUX || exit 1
+	stop_server $TMUX2 || exit 1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -49,14 +51,14 @@ capture()
 # capture is known to show the mode instance under test.
 wait_for()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
+	i=0
+	while [ "$i" -lt 50 ]; do
 		CAPTURED=$(capture)
 		if printf '%s\n' "$CAPTURED" | grep -F -q "$1"; then
 			return 0
 		fi
-		sleep 0.05
-		_i=$((_i + 1))
+		sleep 0.2
+		i=$((i + 1))
 	done
 	fail "timed out waiting for '$1'"
 }
@@ -66,14 +68,14 @@ wait_for()
 # Wait (up to ~10s) until the rendered screen no longer contains $marker.
 wait_gone()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
+	i=0
+	while [ "$i" -lt 50 ]; do
 		CAPTURED=$(capture)
 		if ! printf '%s\n' "$CAPTURED" | grep -F -q "$1"; then
 			return 0
 		fi
-		sleep 0.05
-		_i=$((_i + 1))
+		sleep 0.2
+		i=$((i + 1))
 	done
 	fail "timed out waiting for '$1' to disappear"
 }
@@ -84,15 +86,15 @@ wait_gone()
 # matching capture is left in CAPTURED.
 wait_count()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
+	i=0
+	while [ "$i" -lt 50 ]; do
 		CAPTURED=$(capture)
-		_c=$(printf '%s\n' "$CAPTURED" | grep -F -c "$1")
-		[ "$_c" -eq "$2" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
+		c=$(printf '%s\n' "$CAPTURED" | grep -F -c "$1")
+		[ "$c" -eq "$2" ] && return 0
+		sleep 0.2
+		i=$((i + 1))
 	done
-	fail "timed out waiting for $2 lines of '$1' (have $_c)"
+	fail "timed out waiting for $2 lines of '$1' (have $c)"
 }
 
 # wait_buffers $n
@@ -100,14 +102,14 @@ wait_count()
 # Wait (up to ~10s) until the test server has exactly $n paste buffers.
 wait_buffers()
 {
-	_i=0
-	while [ "$_i" -lt 500 ]; do
-		_c=$($TMUX list-buffers -F x 2>/dev/null | grep -c x)
-		[ "$_c" -eq "$1" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
+	i=0
+	while [ "$i" -lt 50 ]; do
+		c=$($TMUX list-buffers -F x 2>/dev/null | grep -c x)
+		[ "$c" -eq "$1" ] && return 0
+		sleep 0.5
+		i=$((i + 1))
 	done
-	fail "expected $1 buffers, have $_c"
+	fail "expected $1 buffers, have $c"
 }
 
 # wait_clients $n
@@ -115,14 +117,7 @@ wait_buffers()
 # Wait (up to ~10s) until the test server has exactly $n clients attached.
 wait_clients()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
-		_c=$($TMUX list-clients -F x 2>/dev/null | grep -c x)
-		[ "$_c" -eq "$1" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
-	done
-	return 1
+	wait_for_clients "$1" $TMUX || fail "expected $1 clients"
 }
 
 # wait_mode $target $state
@@ -130,28 +125,28 @@ wait_clients()
 # Wait (up to ~10s) until a pane enters or leaves mode.
 wait_mode()
 {
-	_t=$1
-	_want=$2
+	t=$1
+	want=$2
 
-	_i=0
-	while [ "$_i" -lt 200 ]; do
-		_got=$($TMUX display-message -p -t "$_t" '#{pane_in_mode}' \
+	i=0
+	while [ "$i" -lt 50 ]; do
+		got=$($TMUX display-message -p -t "$t" '#{pane_in_mode}' \
 		    2>/dev/null)
-		[ "$_got" = "$_want" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
+		[ "$got" = "$want" ] && return 0
+		sleep 0.2
+		i=$((i + 1))
 	done
-	fail "pane $_t mode state is $_got, expected $_want"
+	fail "pane $t mode state is $got, expected $want"
 }
 
 exit_mode()
 {
-	_m=$1
+	marker=$1
 	shift
 
 	$TMUX send-keys -t aaa:0 "$@" || fail "send-keys $* failed"
 	wait_mode aaa:0 0
-	wait_gone "$_m"
+	wait_gone "$marker"
 }
 
 $TMUX new-session -d -s aaa -x 80 -y 24 'cat' || exit 1
@@ -260,12 +255,12 @@ $TMUX choose-buffer -t aaa:0 -F 'G3' || exit 1
 wait_count ': G3' 1
 exit_mode ': G3' Enter
 i=0
-while [ "$i" -lt 200 ]; do
+while [ "$i" -lt 50 ]; do
 	$TMUX capture-pane -p -t aaa:0 | grep -F -q 'hello buffer' && \
 		break
-	sleep 0.05
+	sleep 0.2
 	i=$((i + 1))
 done
-[ "$i" -lt 200 ] || fail "buffer not pasted into pane"
+[ "$i" -lt 50 ] || fail "buffer not pasted into pane"
 
 exit 0

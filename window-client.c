@@ -1,4 +1,4 @@
-/* $OpenBSD: window-client.c,v 1.49 2026/08/31 12:41:03 kirill Exp $ */
+/* $OpenBSD: window-client.c,v 1.56 2026/11/28 09:21:28 nicm Exp $ */
 
 /*
  * Copyright (c) 2017 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -84,16 +84,21 @@ static const char *window_client_info_lines[] = {
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
 	WINDOW_CLIENT_FEATURE(clipboard) " "
 	WINDOW_CLIENT_FEATURE(cstyle) " "
-	WINDOW_CLIENT_FEATURE(extkeys) " "
-	WINDOW_CLIENT_FEATURE(focus),
+	WINDOW_CLIENT_FEATURE(ecmasgr) " "
+	WINDOW_CLIENT_FEATURE(extkeys),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
+	WINDOW_CLIENT_FEATURE(focus) " "
 	WINDOW_CLIENT_FEATURE(hyperlinks) " "
 	WINDOW_CLIENT_FEATURE(ignorefkeys) " "
-	WINDOW_CLIENT_FEATURE(margins) " "
-	WINDOW_CLIENT_FEATURE(mouse),
+	WINDOW_CLIENT_FEATURE(imagescroll),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
-	WINDOW_CLIENT_FEATURE(osc7) " "
+	WINDOW_CLIENT_FEATURE(kittygraphics) " "
+	WINDOW_CLIENT_FEATURE(margins) " "
+	WINDOW_CLIENT_FEATURE(mouse) " "
+	WINDOW_CLIENT_FEATURE(osc7),
+	"              #[#{E:tree-mode-border-style},acs]x#[default] "
 	WINDOW_CLIENT_FEATURE(overline) " "
+	WINDOW_CLIENT_FEATURE(programstatus) " "
 	WINDOW_CLIENT_FEATURE(progressbar) " "
 	WINDOW_CLIENT_FEATURE(rectfill),
 	"              #[#{E:tree-mode-border-style},acs]x#[default] "
@@ -241,6 +246,7 @@ window_client_build(void *modedata, struct sort_criteria *sort_crit,
 
 		l[i]->references++;
 	}
+	free(l);
 
 	for (i = 0; i < data->item_size; i++) {
 		item = data->item_list[i];

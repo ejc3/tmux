@@ -7,12 +7,12 @@ check_discard()
 {
 	name=$1
 	printf 'OK\n' >"$EXP"
-	_i=0
-	while [ "$_i" -lt 300 ]; do
+	i=0
+	while [ "$i" -lt 300 ]; do
 		capture_grid "$name" >"$TMP"
 		cmp -s "$TMP" "$EXP" && return 0
 		sleep 0.05
-		_i=$((_i + 1))
+		i=$((i + 1))
 	done
 	fail "$name (timed out waiting for discard)"
 }
@@ -24,7 +24,7 @@ test_discard()
 {
 	name=$1
 	prefix=$2
-	start_cmd "$name" 8 3 "printf '$INPUT_DONE'; $INPUT_HOLD"
+	start_cmd "$name" 8 3 "$INPUT_HOLD"
 	$TMUX select-pane -T discard-test || exit 1
 	$TMUX respawn-pane -k \
 	    "perl -e 'print qq{$prefix}, q{x} x 1100000, qq{\e\\\\\e[H\e[2JOK}'; $INPUT_HOLD" || exit 1
@@ -35,12 +35,38 @@ test_discard()
 }
 
 start_cmd csi-param-discard 8 3 \
-    "perl -e 'print qq{\e[}, q{1} x 80, qq{\030OK}'; printf '$INPUT_DONE'; sleep 2"
+    "perl -e 'print qq{\e[}, q{1} x 80, qq{\030OK}'; sleep 2"
 check_capture csi-param-discard 'OK'
 
 start_cmd csi-interm-discard 8 3 \
-    "perl -e 'print qq{\e[    \030OK}'; printf '$INPUT_DONE'; sleep 2"
+    "perl -e 'print qq{\e[    \030OK}'; sleep 2"
 check_capture csi-interm-discard 'OK'
+
+# Accept large values, discard excessive parameters, and keep zeroes valid.
+start_pane csi-large 8 3 'X\033[2147483639CY'
+check_capture csi-large 'X      Y'
+start_pane csi-max 8 3 'X\033[2147483647CY'
+check_capture csi-max 'XY'
+start_pane csi-overflow 8 3 'X\033[2147483648CY'
+check_capture csi-overflow 'XY'
+zeroes=$(awk 'BEGIN { for (i = 0; i < 62; i++) printf "0" }')
+start_pane csi-zeroes 8 3 "X\033[${zeroes}1CY"
+check_capture csi-zeroes 'X Y'
+
+# Apply missing parameters as defaults and discard only the bad colon group.
+start_pane csi-missing 8 3 '\033[31;;mX'
+check_raw_matches csi-missing 'C 0,0 .*fg=default\[8\]'
+start_pane csi-colon-overflow 8 3 '\033[31;2147483648:2;32mX'
+check_raw_matches csi-colon-overflow 'C 0,0 .*fg=green\[2\]'
+
+# Check leading missing parameters and reject excessive lists.
+start_pane csi-leading-missing 8 3 '\033[;3HX'
+check_capture csi-leading-missing '  X'
+params=$(awk 'BEGIN { for (i = 0; i < 22; i++) printf "0;"; printf "31" }')
+start_pane csi-many 8 3 "\033[${params}mX"
+check_raw_matches csi-many 'C 0,0 .*fg=red\[1\]'
+start_pane csi-too-many 8 3 "\033[0;${params}mX"
+check_raw_matches csi-too-many 'C 0,0 .*fg=default\[8\]'
 
 test_discard osc-discard '\e]2;'
 test_discard apc-discard '\e_'
@@ -60,8 +86,7 @@ check_raw_matches malformed-osc \
     'C 0,3 data=\(1,1,K\).* link=NONE linkid=NONE'
 
 start_pane malformed-dcs 8 3 '\033P$qBAD\033\\OK'
-# The reply is echoed by the pane's terminal.
-wait_capture malformed-dcs 'OK^[P0$r
+check_capture malformed-dcs 'OK^[P0$r
 ^[\'
 
 start_pane malformed-utf8 8 3 '\360\200\200\200A\355\240\200B'

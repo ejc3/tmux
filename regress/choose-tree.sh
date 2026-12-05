@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Tests of tree mode (window-tree.c) as driven by choose-tree.
 #
 # Filtering: the -f filter is applied per pane and removes panes, windows and
@@ -24,7 +26,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMP=$(mktemp -d) || exit 1
+TMP=$(test_tmpdir) || exit 1
 TMUX_TMPDIR="$TMP"
 export TMUX_TMPDIR
 TMUX="$TEST_TMUX -LtestA$$ -f/dev/null"
@@ -32,8 +34,8 @@ TMUX2="$TEST_TMUX -LtestB$$ -f/dev/null"
 
 cleanup()
 {
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
+	stop_server $TMUX || exit 1
+	stop_server $TMUX2 || exit 1
 	rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -56,14 +58,14 @@ capture()
 # capture is known to show the mode instance under test.
 wait_for()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
+	i=0
+	while [ "$i" -lt 50 ]; do
 		CAPTURED=$(capture)
 		if printf '%s\n' "$CAPTURED" | grep -F -q "$1"; then
 			return 0
 		fi
-		sleep 0.05
-		_i=$((_i + 1))
+		sleep 0.2
+		i=$((i + 1))
 	done
 	fail "timed out waiting for '$1'"
 }
@@ -73,15 +75,15 @@ wait_for()
 # Wait (up to ~10s) until exactly $n rendered list rows contain $row-marker.
 wait_count()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
+	i=0
+	while [ "$i" -lt 50 ]; do
 		CAPTURED=$(capture)
-		_c=$(printf '%s\n' "$CAPTURED" | grep -F -c "$1")
-		[ "$_c" -eq "$2" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
+		c=$(printf '%s\n' "$CAPTURED" | grep -F -c "$1")
+		[ "$c" -eq "$2" ] && return 0
+		sleep 0.2
+		i=$((i + 1))
 	done
-	fail "timed out waiting for $2 lines of '$1' (have $_c)"
+	fail "timed out waiting for $2 lines of '$1' (have $c)"
 }
 
 # wait_clients $n
@@ -89,14 +91,7 @@ wait_count()
 # Wait (up to ~10s) until the test server has exactly $n clients attached.
 wait_clients()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
-		_c=$($TMUX list-clients -F x 2>/dev/null | grep -c x)
-		[ "$_c" -eq "$1" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
-	done
-	return 1
+	wait_for_clients "$1" $TMUX || fail "expected $1 clients"
 }
 
 # wait_mode $target $state
@@ -104,18 +99,18 @@ wait_clients()
 # Wait (up to ~10s) until a pane enters or leaves mode.
 wait_mode()
 {
-	_t=$1
-	_want=$2
+	t=$1
+	want=$2
 
-	_i=0
-	while [ "$_i" -lt 200 ]; do
-		_got=$($TMUX display-message -p -t "$_t" '#{pane_in_mode}' \
+	i=0
+	while [ "$i" -lt 50 ]; do
+		got=$($TMUX display-message -p -t "$t" '#{pane_in_mode}' \
 		    2>/dev/null)
-		[ "$_got" = "$_want" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
+		[ "$got" = "$want" ] && return 0
+		sleep 0.2
+		i=$((i + 1))
 	done
-	fail "pane $_t mode state is $_got, expected $_want"
+	fail "pane $t mode state is $got, expected $want"
 }
 
 exit_mode()
@@ -266,12 +261,12 @@ $TMUX choose-tree -t aaa:0 -F 'G3' -O index || exit 1
 wait_count ': G3' 9
 $TMUX send-keys -t aaa:0 g Enter || fail "send-keys Enter failed"
 i=0
-while [ "$i" -lt 200 ]; do
+while [ "$i" -lt 50 ]; do
 	[ "$($TMUX list-clients -F '#{client_session}')" = "zzz" ] && break
-	sleep 0.05
+	sleep 0.2
 	i=$((i + 1))
 done
-[ "$i" -lt 200 ] || fail "client did not switch to zzz"
+[ "$i" -lt 50 ] || fail "client did not switch to zzz"
 $TMUX switch-client -c "$($TMUX list-clients -F '#{client_name}')" -t aaa || \
 	exit 1
 wait_mode aaa:0 0
@@ -295,14 +290,14 @@ exit_mode q
 # help renderer deliberately leaves the tree unchanged.
 $TMUX2 resize-window -t out:0 -x 80 -y 50 || exit 1
 i=0
-while [ "$i" -lt 200 ]; do
+while [ "$i" -lt 50 ]; do
 	# The inner session has a one-line status, leaving a 49-line window.
 	[ "$($TMUX display-message -p -t aaa:0 '#{window_height}')" -ge 49 ] &&
 		break
-	sleep 0.05
+	sleep 0.2
 	i=$((i + 1))
 done
-[ "$i" -lt 200 ] || fail "attached client did not resize for tree help"
+[ "$i" -lt 50 ] || fail "attached client did not resize for tree help"
 $TMUX choose-tree -t aaa:0 -F 'G5' -O index || exit 1
 wait_count ': G5' 7
 $TMUX2 send-keys -t out:0 F1 || fail "send-keys F1 failed"
@@ -333,14 +328,14 @@ $TMUX choose-tree -w -t aaa:0 -O index -F 'WT #{window_name}' \
 wait_count 'WT swap-' 2
 $TMUX send-keys -t aaa:0 g j J || fail "window tree swap failed"
 i=0
-while [ "$i" -lt 200 ]; do
+while [ "$i" -lt 50 ]; do
 	aname=$($TMUX display-message -p -t "aaa:$aidx" '#{window_name}')
 	bname=$($TMUX display-message -p -t "aaa:$bidx" '#{window_name}')
 	[ "$aname:$bname" = 'swap-b:swap-a' ] && break
-	sleep 0.05
+	sleep 0.2
 	i=$((i + 1))
 done
-[ "$i" -lt 200 ] || fail "window tree did not swap the two windows"
+[ "$i" -lt 50 ] || fail "window tree did not swap the two windows"
 
 # ':' runs an entered command for the current item and rebuilds the tree when
 # its queued command completes.
@@ -350,15 +345,16 @@ wait_for '(current)'
 $TMUX send-keys -t aaa:0 -l "set-option -g @tree-command '%%'" || exit 1
 $TMUX send-keys -t aaa:0 Enter || exit 1
 i=0
-while [ "$i" -lt 200 ]; do
+while [ "$i" -lt 50 ]; do
 	value=$($TMUX show-option -gqv @tree-command)
 	[ -n "$value" ] && break
-	sleep 0.05
+	sleep 0.2
 	i=$((i + 1))
 done
-[ "$i" -lt 200 ] || fail "window tree entered command did not run"
+[ "$i" -lt 50 ] || fail "window tree entered command did not run"
+sid=$($TMUX display-message -p -t aaa: '#{session_id}')
 case "$value" in
-=aaa:*.) ;;
+"$sid":*.) ;;
 *) fail "window tree command target was '$value'" ;;
 esac
 
@@ -368,14 +364,64 @@ $TMUX send-keys -t aaa:0 g j t j t X || fail "tagged kill keys failed"
 wait_for 'Kill 2 tagged?'
 $TMUX send-keys -t aaa:0 y || fail "tagged kill confirmation failed"
 i=0
-while [ "$i" -lt 200 ]; do
+while [ "$i" -lt 50 ]; do
 	left=$($TMUX list-windows -t aaa -F '#{window_name}' | \
 	    grep -c '^swap-' || true)
 	[ "$left" -eq 0 ] && break
-	sleep 0.05
+	sleep 0.2
 	i=$((i + 1))
 done
-[ "$i" -lt 200 ] || fail "tagged windows were not killed"
+[ "$i" -lt 50 ] || fail "tagged windows were not killed"
 exit_mode q
+
+# --- killing the mode's own session -----------------------------------------
+# Killing the attached session also destroys the pane hosting the tree. The
+# confirmation callback must finish without redrawing the destroyed mode.
+$TMUX set-option -t aaa detach-on-destroy off || exit 1
+$TMUX choose-tree -s -t aaa:0 -F 'G7' -O name || exit 1
+wait_count ': G7' 2
+$TMUX send-keys -t aaa:0 g x || fail "send-keys session kill failed"
+wait_for 'Kill session aaa'
+$TMUX send-keys -t aaa:0 y || fail "session kill confirmation failed"
+i=0
+while [ "$i" -lt 50 ]; do
+	sessions=$($TMUX list-sessions -F '#{session_name}' 2>/dev/null)
+	client_session=$($TMUX list-clients -F '#{client_session}' 2>/dev/null)
+	[ "$sessions" = 'zzz' ] && [ "$client_session" = 'zzz' ] && break
+	sleep 0.2
+	i=$((i + 1))
+done
+[ "$i" -lt 50 ] || fail "killing the tree session killed the server"
+
+# --- killing the mode's own window ------------------------------------------
+# GitHub issue 5864. Killing the only window of aaa also destroys the session.
+# Run with detach-on-destroy off first so the client returns to zzz and can be
+# reused for the default (on) case, where it detaches.
+client=$($TMUX list-clients -F '#{client_name}') || exit 1
+for detach in off on; do
+	$TMUX new-session -d -s aaa 'cat' || exit 1
+	expected_client_session=
+	if [ "$detach" = off ]; then
+		$TMUX set-option -t aaa detach-on-destroy off || exit 1
+		expected_client_session=zzz
+	fi
+	$TMUX switch-client -c "$client" -t aaa || exit 1
+	$TMUX choose-tree -w -t aaa:0 -F "WK $detach" || exit 1
+	wait_for "WK $detach"
+	$TMUX send-keys -t aaa:0 x || fail "send-keys window kill failed"
+	wait_for 'Kill window 0?'
+	$TMUX send-keys -t aaa:0 y || fail "window kill confirmation failed"
+	i=0
+	while [ "$i" -lt 50 ]; do
+		sessions=$($TMUX list-sessions -F '#{session_name}' 2>/dev/null) ||
+			fail "server exited after killing the tree window ($detach)"
+		client_session=$($TMUX list-clients -F '#{client_session}' 2>/dev/null) ||
+			fail "server exited after killing the tree window ($detach)"
+		[ "$sessions" = zzz ] && [ "$client_session" = "$expected_client_session" ] && break
+		sleep 0.2
+		i=$((i + 1))
+	done
+	[ "$i" -lt 50 ] || fail "window kill ($detach): sessions='$sessions' client session='$client_session'"
+done
 
 exit 0

@@ -1,4 +1,4 @@
-/* $OpenBSD: options-table.c,v 1.252 2026/10/09 13:12:14 nicm Exp $ */
+/* $OpenBSD: options-table.c,v 1.260 2026/12/04 13:51:23 nicm Exp $ */
 
 /*
  * Copyright (c) 2011 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -53,6 +53,9 @@ static const char *options_table_status_justify_list[] = {
 static const char *options_table_status_position_list[] = {
 	"top", "bottom", NULL
 };
+static const char *options_table_side_status_list[] = {
+	"off", "left", "right", NULL
+};
 static const char *options_table_bell_action_list[] = {
 	"none", "any", "current", "other", NULL
 };
@@ -62,6 +65,10 @@ static const char *options_table_visual_bell_list[] = {
 static const char *options_table_cursor_style_list[] = {
 	"default", "blinking-block", "block", "blinking-underline", "underline",
 	"blinking-bar", "bar", NULL
+};
+static const char *options_table_copy_cursor_style_list[] = {
+	"inherit", "default", "blinking-block", "block", "blinking-underline",
+	"underline", "blinking-bar", "bar", NULL
 };
 static const char *options_table_pane_scrollbars_list[] = {
 	"off", "modal", "on", "auto-hide", NULL
@@ -78,6 +85,9 @@ static const char *options_table_pane_border_indicators_list[] = {
 static const char *options_table_pane_border_lines_list[] = {
 	"single", "double", "heavy", "simple", "number", "spaces", "none",
 	"rounded", NULL
+};
+static const char *options_table_pane_border_type_list[] = {
+	"joined", "separate", "separate-active", NULL
 };
 static const char *options_table_menu_border_lines_list[] = {
 	"single", "double", "heavy", "simple", "rounded", "padded", "none", NULL
@@ -243,6 +253,50 @@ static const char *options_table_status_format_default[] = {
 	NULL
 };
 
+/* Side status line format. */
+#define OPTIONS_TABLE_SIDE_STATUS_WINDOW \
+	"#[range=window|#{window_index} #{E:window-status-style}]" \
+	"#I:#W#{?window_flags,#{window_flags}, }" \
+	"#[norange default]#[nl]"
+#define OPTIONS_TABLE_SIDE_STATUS_CURRENT \
+	"#[range=window|#{window_index} list=focus " \
+		"#{?#{!=:#{E:window-status-current-style},default}," \
+			"#{E:window-status-current-style}," \
+			"#{E:window-status-style}" \
+		"}" \
+	"]" \
+	"#I:#W#{?window_flags,#{window_flags}, }" \
+	"#[norange list=on default]#[nl]"
+#define OPTIONS_TABLE_SIDE_STATUS_BRANCH \
+	"#[acs fg=themelightgrey]#{?window_end_flag,mq,tq}+" \
+	"#[noacs default] "
+#define OPTIONS_TABLE_SIDE_STATUS_FORMAT1 \
+	"#[list=on]" \
+	"#[list=left-marker]#[acs]-#[noacs]#[nl]" \
+	"#[list=right-marker]#[acs].#[noacs]#[nl]" \
+	"#{?#{e|>:#{server_sessions},1}," \
+		"#{S:" \
+			"#[range=session|#{session_id}]" \
+			"#{session_name}" \
+			"#[norange]#[nl]" \
+			"#{?#{==:#{session_name},#{client_session}}," \
+				"#{W:" \
+					OPTIONS_TABLE_SIDE_STATUS_BRANCH \
+					OPTIONS_TABLE_SIDE_STATUS_WINDOW \
+				"," \
+					OPTIONS_TABLE_SIDE_STATUS_BRANCH \
+					OPTIONS_TABLE_SIDE_STATUS_CURRENT \
+				"}" \
+			",}" \
+		"}" \
+	"," \
+		"#{W:" \
+			OPTIONS_TABLE_SIDE_STATUS_WINDOW \
+		"," \
+			OPTIONS_TABLE_SIDE_STATUS_CURRENT \
+		"}" \
+	"}"
+
 /* Helpers for hook options. */
 #define OPTIONS_TABLE_HOOK(hook_name, default_value, hook_text) \
 	{ .name = hook_name, \
@@ -284,6 +338,7 @@ const struct options_name_map options_other_names[] = {
 	{ "display-panes-active-color", "display-panes-active-colour" },
 	{ "clock-mode-color", "clock-mode-colour" },
 	{ "cursor-color", "cursor-colour" },
+	{ "copy-mode-cursor-color", "copy-mode-cursor-colour" },
 	{ "prompt-cursor-color", "prompt-cursor-colour" },
 	{ "prompt-command-cursor-color", "prompt-command-cursor-colour" },
 	{ "pane-colors", "pane-colours" },
@@ -385,6 +440,13 @@ const struct options_table_entry options_table[] = {
 	  .text = "Default for the 'TERM' environment variable."
 	},
 
+	{ .name = "disable-backoff",
+	  .type = OPTIONS_TABLE_FLAG,
+	  .scope = OPTIONS_TABLE_SERVER,
+	  .default_num = 0,
+	  .text = "Whether to disable output backoff for slow clients."
+	},
+
 	{ .name = "editor",
 	  .type = OPTIONS_TABLE_STRING,
 	  .scope = OPTIONS_TABLE_SERVER,
@@ -469,6 +531,37 @@ const struct options_table_entry options_table[] = {
 	  .text = "Location of the command prompt history file. "
 		  "Empty does not write a history file."
 	},
+
+#ifdef ENABLE_IMAGES
+	{ .name = "image-size-limit",
+	  .type = OPTIONS_TABLE_NUMBER,
+	  .scope = OPTIONS_TABLE_SERVER,
+	  .minimum = 1,
+	  .maximum = UINT_MAX,
+	  .default_num = 64 * 1024 * 1024,
+	  .unit = "bytes",
+	  .text = "Maximum size of an uploaded or decoded image."
+	},
+
+	{ .name = "image-total-count-limit",
+	  .type = OPTIONS_TABLE_NUMBER,
+	  .scope = OPTIONS_TABLE_SERVER,
+	  .minimum = 1,
+	  .maximum = INT_MAX,
+	  .default_num = 1000,
+	  .text = "Maximum number of stored images."
+	},
+
+	{ .name = "image-total-size-limit",
+	  .type = OPTIONS_TABLE_NUMBER,
+	  .scope = OPTIONS_TABLE_SERVER,
+	  .minimum = 1,
+	  .maximum = UINT_MAX,
+	  .default_num = 1024 * 1024 * 1024,
+	  .unit = "bytes",
+	  .text = "Maximum total image pixel memory."
+	},
+#endif
 
 	{ .name = "input-buffer-size",
 	  .type = OPTIONS_TABLE_NUMBER,
@@ -670,7 +763,7 @@ const struct options_table_entry options_table[] = {
 	  .type = OPTIONS_TABLE_STRING,
 	  .scope = OPTIONS_TABLE_SERVER,
 	  .flags = OPTIONS_TABLE_IS_COLOUR,
-	  .default_str = "#{?#{e|>=:#{client_colours},256},gray10,black}",
+	  .default_str = "#{?#{e|>=:#{client_colours},256},gray95,black}",
 	  .text = "Light theme colour for black."
 	},
 
@@ -678,7 +771,7 @@ const struct options_table_entry options_table[] = {
 	  .type = OPTIONS_TABLE_STRING,
 	  .scope = OPTIONS_TABLE_SERVER,
 	  .flags = OPTIONS_TABLE_IS_COLOUR,
-	  .default_str = "#{?#{e|>=:#{client_colours},256},gray95,white}",
+	  .default_str = "#{?#{e|>=:#{client_colours},256},gray10,white}",
 	  .text = "Light theme colour for white."
 	},
 
@@ -972,6 +1065,14 @@ const struct options_table_entry options_table[] = {
 		  "Applications inside panes can use the mouse even when 'off'."
 	},
 
+	{ .name = "mouse-pointer",
+	  .type = OPTIONS_TABLE_FLAG,
+	  .scope = OPTIONS_TABLE_SESSION,
+	  .default_num = 0,
+	  .text = "Whether to change the mouse pointer shape on terminals "
+		  "that support it."
+	},
+
 	{ .name = "prefix",
 	  .type = OPTIONS_TABLE_KEY,
 	  .scope = OPTIONS_TABLE_SESSION,
@@ -1017,6 +1118,40 @@ const struct options_table_entry options_table[] = {
 	  .scope = OPTIONS_TABLE_SESSION,
 	  .default_str = "#S:#I:#W - \"#T\" #{session_alerts}",
 	  .text = "Format of the terminal title to set."
+	},
+
+	{ .name = "side-status",
+	  .type = OPTIONS_TABLE_CHOICE,
+	  .scope = OPTIONS_TABLE_SESSION,
+	  .choices = options_table_side_status_list,
+	  .default_num = 0,
+	  .text = "Whether to draw a vertical status line at the left or "
+		  "right of the terminal."
+	},
+
+	{ .name = "side-status-format",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_SESSION,
+	  .default_str = OPTIONS_TABLE_SIDE_STATUS_FORMAT1,
+	  .text = "Format for the side status line."
+	},
+
+	{ .name = "side-status-style",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_SESSION,
+	  .default_str = "fg=themegreen",
+	  .flags = OPTIONS_TABLE_IS_STYLE,
+	  .separator = ",",
+	  .text = "Style of the side status line."
+	},
+
+	{ .name = "side-status-width",
+	  .type = OPTIONS_TABLE_NUMBER,
+	  .scope = OPTIONS_TABLE_SESSION,
+	  .minimum = 1,
+	  .maximum = SHRT_MAX,
+	  .default_num = 14,
+	  .text = "Width of the side status line."
 	},
 
 	{ .name = "silence-action",
@@ -1388,7 +1523,7 @@ const struct options_table_entry options_table[] = {
 	  .type = OPTIONS_TABLE_STRING,
 	  .scope = OPTIONS_TABLE_WINDOW,
 	  .default_str = "#[align=right]"
-	                 "#{pane_unzoomed_width}x#{pane_unzoomed_height}",
+			 "#{pane_unzoomed_width}x#{pane_unzoomed_height}",
 	  .text = "Format of text shown by 'display-panes', expanded for each "
 		  "pane."
 	},
@@ -1401,6 +1536,22 @@ const struct options_table_entry options_table[] = {
 	  .default_num = 1000,
 	  .unit = "milliseconds",
 	  .text = "Time for which 'display-panes' should show pane numbers."
+	},
+
+	{ .name = "copy-mode-cursor-colour",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .flags = OPTIONS_TABLE_IS_COLOUR,
+	  .default_str = "",
+	  .text = "Colour of the cursor in copy mode."
+	},
+
+	{ .name = "copy-mode-cursor-style",
+	  .type = OPTIONS_TABLE_CHOICE,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .choices = options_table_copy_cursor_style_list,
+	  .default_num = 0,
+	  .text = "Style of the cursor in copy mode."
 	},
 
 	{ .name = "copy-mode-match-style",
@@ -1428,6 +1579,13 @@ const struct options_table_entry options_table[] = {
 	  .flags = OPTIONS_TABLE_IS_STYLE,
 	  .separator = ",",
 	  .text = "Style of the marked line in copy mode."
+	},
+
+	{ .name = "copy-mode-pointer-shape",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
+	  .default_str = "xterm",
+	  .text = "Format of the mouse pointer shape in copy mode."
 	},
 
 	{ .name = "copy-mode-position-format",
@@ -1497,6 +1655,13 @@ const struct options_table_entry options_table[] = {
 	  .choices = options_table_copy_mode_line_numbers_list,
 	  .default_num = 0,
 	  .text = "Line number mode in copy mode."
+	},
+
+	{ .name = "copy-mode-keep-column",
+	  .type = OPTIONS_TABLE_FLAG,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .default_num = 0,
+	  .text = "Keep the cursor column when moving vertically in copy mode."
 	},
 
 	{ .name = "fill-character",
@@ -1654,6 +1819,17 @@ const struct options_table_entry options_table[] = {
 	  .text = "Style of the pane status lines."
 	},
 
+	{ .name = "pane-border-type",
+	  .type = OPTIONS_TABLE_CHOICE,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .choices = options_table_pane_border_type_list,
+	  .default_num = PANE_BORDER_TYPE_JOINED,
+	  .text = "How pane borders are drawn: 'joined' shares borders "
+		  "between adjacent panes, 'separate' draws a full border "
+		  "around each pane, 'separate-active' uses the same layout "
+		  "but only draws the border around the active pane."
+	},
+
 	{ .name = "pane-colours",
 	  .type = OPTIONS_TABLE_COLOUR,
 	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
@@ -1695,6 +1871,23 @@ const struct options_table_entry options_table[] = {
 	  .choices = options_table_pane_scrollbars_position_list,
 	  .default_num = PANE_SCROLLBARS_RIGHT,
 	  .text = "Pane scrollbar position."
+	},
+
+	{ .name = "pointer-shape",
+	  .type = OPTIONS_TABLE_STRING,
+	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
+	  .default_str = "#{?#{&&:#{border_side},"
+			 "#{||:#{==:#{mouse_location},Border},"
+			 "#{==:#{mouse_location},SideStatusBorder}}},"
+			 "#{?#{&&:#{pane_floating_flag},"
+			 "#{==:#{border_side},Top}},fleur,"
+			 "#{?#{||:#{==:#{border_side},Left},"
+			 "#{==:#{border_side},Right}},"
+			 "sb_h_double_arrow,sb_v_double_arrow}},"
+			 "#{?#{&&:#{==:#{mouse_location},Pane},"
+			 "#{&&:#{mouse_meta},#{pane_floating_flag}}},"
+			 "fleur,left_ptr}}",
+	  .text = "Format of the mouse pointer shape."
 	},
 
 	{ .name = "remain-on-exit",
@@ -1755,6 +1948,15 @@ const struct options_table_entry options_table[] = {
 	  .scope = OPTIONS_TABLE_WINDOW|OPTIONS_TABLE_PANE,
 	  .default_num = 0,
 	  .text = "Whether typing should be sent to all panes simultaneously."
+	},
+
+	{ .name = "tiled-layout-min-columns",
+	  .type = OPTIONS_TABLE_NUMBER,
+	  .scope = OPTIONS_TABLE_WINDOW,
+	  .minimum = 1,
+	  .maximum = USHRT_MAX,
+	  .default_num = 1,
+	  .text = "Minimum number of columns in the 'tiled' layout. "
 	},
 
 	{ .name = "tiled-layout-max-columns",

@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Exercise modes while their backing objects are changed from outside the
 # client displaying the mode. This catches stale selection indexes and pointers
 # after a mode list is shrunk or rebuilt.
@@ -8,7 +10,7 @@ PATH=/bin:/usr/bin
 TERM=screen
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-TMP=$(mktemp -d) || exit 1
+TMP=$(test_tmpdir) || exit 1
 TMUX_TMPDIR="$TMP"
 export TMUX_TMPDIR
 
@@ -17,17 +19,9 @@ TMUX2="$TEST_TMUX -LtestB$$ -f/dev/null"
 
 cleanup_servers()
 {
-	$TMUX kill-server 2>/dev/null
-	$TMUX2 kill-server 2>/dev/null
-	_i=0
-	while ! $TMUX ls 2>&1 | grep -qE 'no server running|No such file' || ! $TMUX2 ls 2>&1 | grep -qE 'no server running|No such file'; do
-		_i=$((_i + 1))
-		if [ "$_i" -ge 400 ]; then
-			echo "servers did not exit" >&2
-			exit 1
-		fi
-		sleep 0.05
-	done
+	stop_server $TMUX || exit 1
+	stop_server $TMUX2 || exit 1
+	sleep 0.5
 }
 
 cleanup()
@@ -57,54 +51,47 @@ assert_alive()
 
 wait_clients()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
-		_c=$($TMUX list-clients -F x 2>/dev/null | grep -c x)
-		[ "$_c" -eq "$1" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
-	done
-	fail "expected $1 clients, have $_c"
+	wait_for_clients "$1" $TMUX || fail "expected $1 clients"
 }
 
 wait_for()
 {
-	_i=0
-	while [ "$_i" -lt 200 ]; do
+	i=0
+	while [ "$i" -lt 50 ]; do
 		capture | grep -F -q "$1" && return 0
-		sleep 0.05
-		_i=$((_i + 1))
+		sleep 0.2
+		i=$((i + 1))
 	done
 	fail "timed out waiting for '$1'"
 }
 
 wait_mode()
 {
-	_t=$1
-	_want=$2
+	t=$1
+	want=$2
 
-	_i=0
-	while [ "$_i" -lt 200 ]; do
-		_got=$($TMUX display-message -p -t "$_t" '#{pane_in_mode}' \
+	i=0
+	while [ "$i" -lt 50 ]; do
+		got=$($TMUX display-message -p -t "$t" '#{pane_in_mode}' \
 		    2>/dev/null)
-		[ "$_got" = "$_want" ] && return 0
-		sleep 0.05
-		_i=$((_i + 1))
+		[ "$got" = "$want" ] && return 0
+		sleep 0.2
+		i=$((i + 1))
 	done
-	fail "pane $_t mode state is $_got, expected $_want"
+	fail "pane $t mode state is $got, expected $want"
 }
 
 repeat_key()
 {
-	_t=$1
-	_key=$2
-	_count=$3
+	t=$1
+	key=$2
+	count=$3
 
-	_i=0
-	while [ "$_i" -lt "$_count" ]; do
-		$TMUX send-keys -t "$_t" "$_key" || \
-			fail "failed to send $_key to $_t"
-		_i=$((_i + 1))
+	i=0
+	while [ "$i" -lt "$count" ]; do
+		$TMUX send-keys -t "$t" "$key" || \
+			fail "failed to send $key to $t"
+		i=$((i + 1))
 	done
 }
 

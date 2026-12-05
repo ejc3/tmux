@@ -1,4 +1,4 @@
-/* $OpenBSD: control.c,v 1.68 2026/09/09 08:30:05 nicm Exp $ */
+/* $OpenBSD: control.c,v 1.70 2026/11/21 12:48:19 nicm Exp $ */
 
 /*
  * Copyright (c) 2012 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -664,6 +664,7 @@ control_write_output(struct client *c, struct window_pane *wp)
 
 ignore:
 	log_debug("%s: %s: ignoring pane %%%u", __func__, c->name, wp->id);
+	control_discard_pane(c, cp);
 	window_pane_update_used_data(wp, &cp->offset, SIZE_MAX);
 	window_pane_update_used_data(wp, &cp->queued, SIZE_MAX);
 }
@@ -1032,7 +1033,11 @@ control_start(struct client *c)
 void
 control_ready(struct client *c)
 {
-	bufferevent_enable(c->control_state->read_event, EV_READ);
+	struct control_state	*cs = c->control_state;
+
+	if (cs == NULL)
+		return;
+	bufferevent_enable(cs->read_event, EV_READ);
 }
 
 /* Discard all output for a client. */

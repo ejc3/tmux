@@ -89,7 +89,7 @@ has '\033\\[38;5;196mred' ||
     { echo "RGB colour not written as the terminal can show it"; exit 1; }
 has '38;2;255;0;0' && { echo "RGB colour written to a terminal without"; exit 1; }
 # tmux keeps a program's images and gives them to terminals with the
-# protocol itself (kitty-graphics.sh); this one has none.
+# protocol itself (image-kitty-*.sh); this one has none.
 hasf '\033_G' && { echo "graphics command written"; exit 1; }
 hasf '\033]22;?' && { echo "pointer shape query written"; exit 1; }
 # tmux sets the pointer shape itself (pointer-shape.sh), and this terminal

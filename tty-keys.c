@@ -1,4 +1,4 @@
-/* $OpenBSD: tty-keys.c,v 1.216 2026/10/06 17:49:45 nicm Exp $ */
+/* $OpenBSD: tty-keys.c,v 1.229 2026/12/04 13:51:23 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -51,6 +51,8 @@ struct tty_key_parse {
 #define TTY_KEY_PARSE_NO_META 0x1
 };
 
+#define TTY_PROGRAM_STATUS_REPLY_LIMIT 4096
+
 static void	tty_keys_add1(struct tty_key **, const char *, key_code);
 static void	tty_keys_add(struct tty *, const char *, key_code);
 static void	tty_keys_free1(struct tty_key *);
@@ -71,14 +73,18 @@ static int	tty_keys_device_attributes2(struct tty *, const char *, size_t,
 		    size_t *, int);
 static int	tty_keys_extended_device_attributes(struct tty *, const char *,
 		    size_t, size_t *, int);
+static int	tty_keys_program_status(struct tty *, const char *, size_t,
+		    size_t *, int);
 static int	tty_keys_sync(struct tty *, const char *, size_t, size_t *,
 		    int);
 static int	tty_keys_notify(struct tty *, const char *, size_t, size_t *,
 		    int);
-static int	tty_keys_kgfx(struct tty *, const char *, size_t, size_t *,
-		    int);
 static int	tty_keys_kkeys(struct tty *, const char *, size_t, size_t *,
 		    int);
+#ifdef ENABLE_IMAGES
+static int	tty_keys_kitty_graphics(struct tty *, const char *, size_t,
+		    size_t *, int);
+#endif
 static int	tty_keys_colours1(struct tty *, const char *, size_t, size_t *,
 		    int);
 static int	tty_keys_palette(struct tty *, const char *, size_t, size_t *,
@@ -94,16 +100,19 @@ static const struct {
 	int	      (*fn)(struct tty *, const char *, size_t, size_t *, int);
 } tty_keys_replies[] = {
 	{ KEYC_REPORT_CLIPBOARD, tty_keys_clipboard },
+	{ KEYC_REPORT_PROGRAM_STATUS, tty_keys_program_status },
 	{ KEYC_REPORT_SYNC, tty_keys_sync },
 	{ KEYC_REPORT_NOTIFY, tty_keys_notify },
-	{ KEYC_REPORT_KGFX, tty_keys_kgfx },
 	{ KEYC_REPORT_KKEYS, tty_keys_kkeys },
 	{ KEYC_REPORT_DA, tty_keys_device_attributes },
 	{ KEYC_REPORT_DA2, tty_keys_device_attributes2 },
 	{ KEYC_REPORT_XDA, tty_keys_extended_device_attributes },
 	{ KEYC_REPORT_COLOURS, tty_keys_colours1 },
 	{ KEYC_REPORT_PALETTE, tty_keys_palette },
-	{ KEYC_REPORT_WINSZ, tty_keys_winsz }
+	{ KEYC_REPORT_WINSZ, tty_keys_winsz },
+#ifdef ENABLE_IMAGES
+	{ KEYC_REPORT_KITTY_GRAPHICS, tty_keys_kitty_graphics }
+#endif
 };
 
 /* A key tree entry. */
@@ -584,7 +593,7 @@ tty_keys_build(struct tty *tty)
 	if (o != NULL) {
 		for (i = 0; i <= KEYC_NUSER; i++) {
 			ov = options_array_getv(o, "%u", i);
-			if (ov != NULL)
+			if (ov != NULL && *ov->string != '\0')
 				tty_keys_add(tty, ov->string, KEYC_USER + i);
 		}
 	}
@@ -787,13 +796,19 @@ tty_keys_next1(struct tty *tty, const char *buf, size_t len,
 static void
 tty_keys_apply(struct tty *tty, const char *buf, struct tty_key_parse *kp)
 {
-	size_t	size;
-	u_int	i;
+	struct mouse_event	*m = &kp->m;
+	size_t			 size;
+	u_int			 i, b;
 
 	if (kp->key == KEYC_MOUSE) {
-		tty->mouse_last_x = kp->m.x;
-		tty->mouse_last_y = kp->m.y;
-		tty->mouse_last_b = kp->m.b;
+		tty->mouse_last_x = m->x;
+		tty->mouse_last_y = m->y;
+		tty->mouse_last_b = m->b;
+		if (m->sgr_type != ' ')
+			b = m->sgr_b;
+		else
+			b = m->b;
+		tty->mouse_last_modifiers = b & MOUSE_MASK_MODIFIERS;
 		return;
 	}
 	for (i = 0; i < nitems(tty_keys_replies); i++) {
@@ -952,8 +967,8 @@ partial_key:
 		if (delay < 500)
 			delay = 500;
 	}
-	if (tty->flags & (TTY_WAITFG|TTY_WAITBG) ||
-	    tty->flags & (TTY_OSC52QUERY|TTY_WINSIZEQUERY) ||
+	if (tty->flags & (TTY_WAITFG|TTY_WAITBG|TTY_OSC52QUERY) ||
+	    tty->flags & (TTY_WINSZQUERY|TTY_WINSZPIXELS) ||
 	    (tty->flags & TTY_ALL_REQUEST_FLAGS) != TTY_ALL_REQUEST_FLAGS ||
 	    !TAILQ_EMPTY(&c->input_requests)) {
 		log_debug("%s: increasing delay (active query)", c->name);
@@ -1265,10 +1280,8 @@ tty_keys_extended_key(struct tty *tty, const char *buf, size_t len,
 	    (nkey & KEYC_MASK_MODIFIERS) == KEYC_SHIFT)
 		nkey &= ~KEYC_SHIFT;
 
-	if (log_get_level() != 0) {
-		log_debug("%s: extended key %.*s is %llx (%s)", c->name,
-		    (int)*size, buf, nkey, key_string_lookup_key(nkey, 1));
-	}
+	log_debug("%s: extended key %.*s is %llx (%s)", c->name, (int)*size,
+	    buf, nkey, key_string_lookup_key(nkey, 1));
 
 	*key = nkey;
 	return (0);
@@ -1561,6 +1574,63 @@ tty_keys_clipboard(struct tty *tty, const char *buf, size_t len, size_t *size,
 	return (0);
 }
 
+/* Handle an OSC 7501 program status reply. */
+static int
+tty_keys_program_status(struct tty *tty, const char *buf, size_t len,
+    size_t *size, int apply)
+{
+	struct client		*c = tty->client;
+	static const char	 prefix[] = "\033]7501;?";
+	size_t			 i, end, limit;
+	int			 features = c->term_features;
+
+	*size = 0;
+	for (i = 0; i < sizeof prefix - 1; i++) {
+		if (i == len)
+			return (1);
+		if (buf[i] != prefix[i])
+			return (-1);
+	}
+	if (i == len)
+		return (1);
+	if (buf[i] != ':' && buf[i] != '\007' && buf[i] != '\033')
+		return (-1);
+	if (buf[i] == '\033' && i + 1 < len && buf[i + 1] != '\\')
+		return (-1);
+
+	limit = len;
+	if (limit > TTY_PROGRAM_STATUS_REPLY_LIMIT)
+		limit = TTY_PROGRAM_STATUS_REPLY_LIMIT;
+	for (end = i; end < limit; end++) {
+		if (buf[end] == '\007') {
+			*size = end + 1;
+			break;
+		}
+		if (buf[end] == '\033') {
+			if (end + 1 < limit && buf[end + 1] == '\\') {
+				*size = end + 2;
+				break;
+			}
+		}
+	}
+	if (*size == 0) {
+		if (len >= TTY_PROGRAM_STATUS_REPLY_LIMIT)
+			return (-1);
+		return (1);
+	}
+	if (!apply)
+		return (0);
+
+	tty_parse_client_features(c, "programstatus", ",");
+	if (c->term_features != features) {
+		tty_update_features(tty);
+		server_client_set_program_status(c);
+	}
+	tty->flags |= TTY_HAVEPROGRAMSTATUS;
+
+	return (0);
+}
+
 /*
  * Handle primary device attributes input. Returns 0 for success, -1 for
  * failure, 1 for partial.
@@ -1641,13 +1711,8 @@ tty_keys_device_attributes(struct tty *tty, const char *buf, size_t len,
 	log_debug("%s: received primary DA %.*s", c->name, (int)*size, buf);
 
 	tty_update_features(tty);
-	tty->flags |= TTY_HAVEDA;
-
-	/* No answer to the kitty graphics query before this: not there. */
-	if (~tty->flags & TTY_HAVEKGFX) {
-		tty->flags |= TTY_HAVEKGFX;
-		kgfx_known(c);
-	}
+	tty->flags |= TTY_ALL_REQUEST_FLAGS;
+	tty->flags &= ~(TTY_WAITBG|TTY_WAITFG);
 
 	return (0);
 }
@@ -1724,6 +1789,55 @@ tty_keys_sync(struct tty *tty, const char *buf, size_t len, size_t *size,
 	}
 	return (0);
 }
+
+#ifdef ENABLE_IMAGES
+/*
+ * Handle a Kitty graphics query response. Returns 0 for success, -1 for
+ * failure, 1 for partial.
+ */
+static int
+tty_keys_kitty_graphics(struct tty *tty, const char *buf, size_t len,
+    size_t *size, int apply)
+{
+	struct client		*c = tty->client;
+	static const char	 prefix[] = "\033_Gi=31;";
+	size_t			 i, end;
+
+	*size = 0;
+	if (tty->flags & TTY_HAVEKITTYGRAPHICS)
+		return (-1);
+
+	for (i = 0; i < (sizeof prefix) - 1; i++) {
+		if (i == len)
+			return (1);
+		if (buf[i] != prefix[i])
+			return (-1);
+	}
+	for (end = i; end < len; end++) {
+		if (buf[end] == '\033')
+			break;
+		if (buf[end] < ' ' || buf[end] > '~')
+			return (-1);
+	}
+	if (end == len || end + 1 == len)
+		return (1);
+	if (end == i || buf[end + 1] != '\\')
+		return (-1);
+	*size = end + 2;
+	if (!apply)
+		return (0);
+
+	if (end - i == 2 && memcmp(buf + i, "OK", 2) == 0) {
+		tty_parse_client_features(c, "kittygraphics", ",");
+		tty_update_features(tty);
+	}
+	log_debug("%s: received Kitty graphics response %.*s", c->name,
+	    (int)*size, buf);
+	tty->flags |= TTY_HAVEKITTYGRAPHICS;
+
+	return (0);
+}
+#endif
 
 /*
  * Handle secondary device attributes input. Returns 0 for success, -1 for
@@ -1866,6 +1980,8 @@ tty_keys_extended_device_attributes(struct tty *tty, const char *buf,
 		tty_default_features(c, "mintty", 0);
 	else if (strncmp(tmp, "foot(", 5) == 0)
 		tty_default_features(c, "foot", 0);
+	else if (strncmp(tmp, "kitty(", 6) == 0)
+		tty_default_features(c, "kitty", 0);
 	else if (strncmp(tmp, "WezTerm ", 7) == 0)
 		tty_default_features(c, "WezTerm", 0);
 	else if (strncmp(tmp, "ghostty ", 8) == 0)
@@ -1985,8 +2101,12 @@ tty_keys_colours1(struct tty *tty, const char *buf, size_t len, size_t *size,
 
 	n = tty_keys_colours(tty, buf, len, size, &tty->fg, &tty->bg);
 	if (n == 0) {
-		if (tty->bg != bg)
+		if (tty->bg != bg) {
 			server_client_update_theme_colours(c);
+			if (tty->flags & TTY_OPENED)
+				tty_invalidate(tty);
+			server_redraw_client(c);
+		}
 		session_theme_changed(c->session);
 	}
 	return (n);
@@ -2071,11 +2191,12 @@ tty_keys_winsz(struct tty *tty, const char *buf, size_t len, size_t *size,
 	size_t		 end;
 	char		 tmp[64];
 	u_int		 sx, sy, xpixel, ypixel, char_x, char_y;
+	int		 resize;
 
 	*size = 0;
 
 	/* If we did not request this, ignore it. */
-	if (!(tty->flags & TTY_WINSIZEQUERY))
+	if (!(tty->flags & (TTY_WINSZQUERY|TTY_WINSZPIXELS)))
 		return (-1);
 
 	/* First two bytes are always \033[. */
@@ -2088,10 +2209,7 @@ tty_keys_winsz(struct tty *tty, const char *buf, size_t len, size_t *size,
 	if (len == 2)
 		return (1);
 
-	/*
-	 * Stop at either 't' or anything that isn't a
-	 * number or ';'.
-	 */
+	/* Stop at either 't' or anything that isn't a number or ';'. */
 	for (end = 2; end < len && end != sizeof tmp; end++) {
 		if (buf[end] == 't')
 			break;
@@ -2109,25 +2227,42 @@ tty_keys_winsz(struct tty *tty, const char *buf, size_t len, size_t *size,
 
 	/* Try to parse the window size sequence. */
 	if (sscanf(tmp, "8;%u;%u", &sy, &sx) == 2) {
+		if (!(tty->flags & TTY_WINSZQUERY))
+			return (-1);
 		*size = end + 1;
 		if (!apply)
 			return (0);
 
-		/* Window size in characters. */
-		tty_set_size(tty, sx, sy, tty->xpixel, tty->ypixel);
+		resize = (tty->flags & TTY_WINSZAPPLY);
+		tty->flags &= ~(TTY_WINSZQUERY|TTY_WINSZAPPLY);
+
+		if (sx == 0 ||
+		    sy == 0 ||
+		    sx > CLIENT_MAX_TERM_SIZE ||
+		    sy > CLIENT_MAX_TERM_SIZE) {
+			log_debug("%s: ignoring reported size %ux%u",
+			    c->name, sx, sy);
+			return (0);
+		}
+		if (resize)
+			server_client_size_changed(c, sx, sy);
+		else if (tty_set_size(tty, sx, sy, tty->xpixel, tty->ypixel))
+			server_redraw_client(c);
 		return (0);
 	} else if (sscanf(tmp, "4;%u;%u", &ypixel, &xpixel) == 2) {
+		if (!(tty->flags & TTY_WINSZPIXELS))
+			return (-1);
 		*size = end + 1;
 		if (!apply)
 			return (0);
+		tty->flags &= ~TTY_WINSZPIXELS;
 
-		/* Window size in pixels. */
 		char_x = (xpixel && tty->sx) ? xpixel / tty->sx : 0;
 		char_y = (ypixel && tty->sy) ? ypixel / tty->sy : 0;
-		tty_set_size(tty, tty->sx, tty->sy, char_x, char_y);
+		if (tty_set_size(tty, tty->sx, tty->sy, char_x, char_y))
+			server_redraw_client(c);
 		tty_invalidate(tty);
-
-		tty->flags &= ~TTY_WINSIZEQUERY;
+		recalculate_sizes();
 		return (0);
 	}
 
@@ -2171,55 +2306,6 @@ tty_keys_notify(struct tty *tty, const char *buf, size_t len, size_t *size,
 		return (0);
 	log_debug("%s: received notification %.*s", c->name, (int)*size, buf);
 	server_client_notify_reply(c, buf + 2, i - 2, end);
-	return (0);
-}
-
-/*
- * Handle a kitty graphics response, \033_G...\033\\. The answer to tmux's
- * query (the largest id) saying OK means the terminal has the protocol.
- * Returns 0 for success, -1 for failure, 1 for partial.
- */
-static int
-tty_keys_kgfx(struct tty *tty, const char *buf, size_t len, size_t *size,
-    int apply)
-{
-	struct client		*c = tty->client;
-	static const char	 query[] = "\033_Gi=4294967295;";
-	size_t			 i;
-
-	*size = 0;
-	for (i = 0; i < 3; i++) {
-		if (i == len)
-			return (1);
-		if (buf[i] != "\033_G"[i])
-			return (-1);
-	}
-	for (; i + 1 < len; i++) {
-		if (buf[i] == '\033' && buf[i + 1] == '\\')
-			break;
-	}
-	if (i + 1 >= len)
-		return (1);
-	*size = i + 2;
-	if (!apply)
-		return (0);
-	log_debug("%s: received kitty graphics %.*s", c->name, (int)*size,
-	    buf);
-
-	/* An OK after tmux stopped waiting (after DA1, say) still counts. */
-	if (*size < (sizeof query) - 1 ||
-	    memcmp(buf, query, (sizeof query) - 1) != 0)
-		return (0);
-	if (memcmp(buf + (sizeof query) - 1, "OK", 2) == 0 &&
-	    (~tty->term->flags & TERM_KGFX)) {
-		tty_parse_client_features(c, "kittygraphics", ",");
-		tty_update_features(tty);
-		kgfx_client_sync(c);
-	}
-	if (~tty->flags & TTY_HAVEKGFX) {
-		tty->flags |= TTY_HAVEKGFX;
-		kgfx_known(c);
-	}
 	return (0);
 }
 

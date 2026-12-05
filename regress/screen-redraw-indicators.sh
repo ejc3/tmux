@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Exercise screen-redraw.c pane-border-indicators: the arrow indicators that
 # point at the active pane, and the two-pane border colour split.
 #
@@ -31,46 +33,16 @@ fail() {
 	exit 1
 }
 
-# settle [-e]: wait until the inner server has gone round its loop and the
-# outer pane has read what it drew (unchanged for 0.15 s, up to 5 s).
-settle() {
-	$TMUX2 display -p x >/dev/null || exit 1
-	_prev=$($TMUX capturep -p $1 | cksum)
-	_n=0
-	_i=0
-	while [ $_n -lt 3 ] && [ $_i -lt 100 ]; do
-		sleep 0.05
-		_cur=$($TMUX capturep -p $1 | cksum)
-		if [ "$_cur" = "$_prev" ]; then
-			_n=$((_n + 1))
-		else
-			_n=0
-			_prev=$_cur
-		fi
-		_i=$((_i + 1))
-	done
-}
-
 # compare <name> [-e]: capture the outer pane and compare (or generate).
 compare() {
-	settle $2
-	$TMUX capturep -p $2 >$TMP || exit 1
-	if [ -z "$GENERATE" ]; then
-		# A slow redraw still gets up to 20 s to match.
-		_i=0
-		until cmp -s $TMP "$RESULTS/$1.result"; do
-			_i=$((_i + 1))
-			[ $_i -lt 400 ] || break
-			sleep 0.05
-			$TMUX capturep -p $2 >$TMP || exit 1
-		done
-	fi
 	if [ -n "$GENERATE" ]; then
-		cp $TMP "$RESULTS/$1.result" || exit 1
+		sleep 1
+		$TMUX capturep -p $2 >"$TMP" || exit 1
+		cp "$TMP" "$RESULTS/$1.result" || exit 1
 		echo "generated $1"
 	else
-		cmp -s $TMP "$RESULTS/$1.result" || \
-			fail "scene $1 differs from $RESULTS/$1.result"
+		wait_until capture_matches_file "$RESULTS/$1.result" "$TMP" $TMUX capturep -p $2 ||
+		    fail "scene $1 differs from $RESULTS/$1.result"
 	fi
 }
 
@@ -95,12 +67,7 @@ $TMUX set -g window-size manual || exit 1
 $TMUX set -g default-terminal "tmux-256color" || exit 1
 $TMUX send -l "$TMUX2 attach" || exit 1
 $TMUX send Enter || exit 1
-_i=0
-until [ -n "$($TMUX2 list-clients -F '#{client_termtype}' 2>/dev/null)" ]; do
-	_i=$((_i + 1))
-	[ $_i -lt 400 ] || fail "inner client did not attach"
-	sleep 0.05
-done
+sleep 1
 
 # --- Arrows: must appear for whichever pane is active (GitHub #4780). ---
 

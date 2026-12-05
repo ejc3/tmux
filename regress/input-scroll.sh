@@ -43,27 +43,43 @@ ZZZZZ
 22222
 44444'
 
+# Move overlapping and disjoint groups of lines in both directions.
+start_pane il-overlap 4 6 '111\n222\n333\n444\n555\n666\033[2;1H\033[2L'
+check_capture il-overlap '111
+
+
+222
+333
+444'
+
+start_pane il-disjoint 4 6 '111\n222\n333\n444\n555\n666\033[2;1H\033[3L'
+check_capture il-disjoint '111
+
+
+
+222
+333'
+
+start_pane dl-overlap 4 6 '111\n222\n333\n444\n555\n666\033[2;1H\033[2M'
+check_capture dl-overlap '111
+444
+555
+666'
+
+start_pane dl-disjoint 4 6 '111\n222\n333\n444\n555\n666\033[2;1H\033[3M'
+check_capture dl-disjoint '111
+555
+666'
+
 start_pane nel 5 3 'AA\033EBC\n'
 check_capture nel 'AA
 BC'
 
-$TMUX kill-server 2>/dev/null
-i=0
-while ! $TMUX ls 2>&1 | grep -qE 'no server running|No such file'; do
-	i=$((i + 1))
-	[ $i -ge 400 ] && { echo "FAIL: server did not exit"; exit 1; }
-	sleep 0.05
-done
-# The output ends with OSC 7: once the pane path is set, all of it is read.
+stop_server $TMUX || exit 1
 $TMUX new-session -d -x 5 -y 3 -s history \; \
     set-option -g history-limit 3 \; \
-    respawn-pane -k "printf '01\n02\n03\n04\n05\n06\033]7;done\007'; $INPUT_HOLD" || exit 1
-i=0
-until [ "$($TMUX display -p -t history: '#{pane_path}')" = done ]; do
-	i=$((i + 1))
-	[ $i -ge 400 ] && { echo "FAIL: history output not read"; exit 1; }
-	sleep 0.05
-done
+    respawn-pane -k "printf '01\n02\n03\n04\n05\n06'; $INPUT_HOLD" || exit 1
+sleep 0.3
 $TMUX capture-pane -pN -t history: -S - -E - | normalize_capture >"$TMP"
 printf "%s\n" '01
 02
@@ -80,5 +96,5 @@ printf "%s\n" '04
 06' >"$EXP"
 cmp "$TMP" "$EXP" || fail "clear-history"
 
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX || exit 1
 exit $exit_status

@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Application synchronized updates must remain one physical client transaction,
 # including when BSU, printable cells and ESU arrive in one pane read.
 
@@ -10,7 +12,7 @@ export PATH TERM LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
 
-DIR=$(mktemp -d) || exit 1
+DIR=$(test_tmpdir) || exit 1
 TMUX_TMPDIR=$DIR
 export TMUX_TMPDIR
 
@@ -29,8 +31,8 @@ fail()
 
 cleanup()
 {
-	$OUTER kill-server 2>/dev/null
-	$INNER kill-server 2>/dev/null
+	stop_server $OUTER || exit 1
+	stop_server $INNER || exit 1
 	rm -rf "$DIR"
 }
 trap cleanup 0 1 15
@@ -94,12 +96,14 @@ while (!-e $control) {
 	select undef, undef, undef, 0.01;
 }
 for my $frame (0 .. 1) {
+	# Change the style too, so unchanged parts of each marker are redrawn.
+	my $style = $frame ? "\e[32m" : "\e[31m";
 	my @rows;
 	for my $row (0 .. 23) {
 		my $marker = sprintf "FRAME_%06d_ROW_%02d_", $frame, $row;
 		push @rows, substr($marker . ('X' x 79), 0, 79);
 	}
-	my $frame = "\e[?2026h\e[H" . join("\r\n", @rows) .
+	my $frame = "\e[?2026h\e[H$style" . join("\r\n", @rows) .
 	    "\e[?2026l";
 	my $written = syswrite STDOUT, $frame;
 	die "short synchronized frame write\n"

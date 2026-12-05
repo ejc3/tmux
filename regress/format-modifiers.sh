@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Tests of format modifiers as described in tmux(1) FORMATS.
 #
 # This complements format-strings.sh (which covers escapes, conditionals,
@@ -31,7 +33,7 @@ cleanup()
 		kill "$pid" 2>/dev/null
 		wait "$pid" 2>/dev/null
 	done
-	$TMUX kill-server 2>/dev/null
+	stop_server $TMUX || exit 1
 	rm -f "$FIFO1" "$FIFO2"
 }
 trap cleanup 0
@@ -98,7 +100,7 @@ assert_alive()
 	fi
 }
 
-$TMUX kill-server 2>/dev/null
+stop_server $TMUX || exit 1
 $TMUX new-session -d -s main -x 80 -y 24 || exit 1
 
 # Single-window session used by test_expand for format_expand-context tests.
@@ -121,6 +123,8 @@ $TMUX set -g @sq "a'b" || exit 1       # a single quote for q/s:
 $TMUX set -g @sub 'abABab' || exit 1
 $TMUX set -g @slash 'foo/bar foo/' || exit 1
 $TMUX set -g @nl "$(printf 'a\nb')" || exit 1
+$TMUX set -g @pad '  ab  ' || exit 1
+$TMUX set -g @ff 'foofoo' || exit 1
 q_s_nl=$(printf "'a\nb'")
 
 
@@ -225,10 +229,24 @@ test_format "#{e|/|f|2:10,3}" "3.33"
 # Default number of decimal places for float is two.
 test_format "#{e|*|f:2.5,2}" "5.00"
 
-# Division by zero must not crash the server (result is unspecified).
-$TMUX display-message -p "#{e|/|:5,0}" >/dev/null 2>&1
-$TMUX display-message -p "#{e|/|f:5,0}" >/dev/null 2>&1
-assert_alive "division by zero"
+# An integer expression with a side or result that is NaN or out of the range
+# of a long long expands to empty: division or modulus by zero, nan or inf, or
+# 1e30. LLONG_MAX written out is 2^63 as a double, which is out of range; the
+# largest double below 2^63 and -2^63 still convert. Comparisons are integer
+# expressions too. Floating point gives inf.
+test_format "#{e|/|:5,0}" ""
+test_format "#{e|m|:0,0}" ""
+test_format "#{e|m|:7,0}" ""
+test_format "#{e|+|:nan,0}" ""
+test_format "#{e|+|:-inf,1}" ""
+test_format "#{e|-|:1e30,1e30}" ""
+test_format "#{e|*|:1e30,1}" ""
+test_format "#{e|+|:9223372036854775807,0}" ""
+test_format "#{e|<|:nan,1}" ""
+test_format "#{e|+|:9223372036854774784,0}" "9223372036854774784"
+test_format "#{e|-|:-9223372036854775808,0}" "-9223372036854775808"
+test_format "#{e|/|f:5,0}" "inf"
+assert_alive "expressions with no integer value"
 
 
 # --- ASCII and repeat ----------------------------------------------------
@@ -341,6 +359,9 @@ test_expand "#{t/f/%Y-%m-%d:@ts}" "2001-09-09"
 test_expand "#{t/f/%H#:%M#:%S:@ts}" "01:46:40"
 # An escaped comma in the custom format is unescaped before strftime.
 test_expand "#{t/f/%Y#,end:@ts}" "2001,end"
+# A result too long for the buffer is empty.
+long=$(printf '%0600d' 0)
+test_expand "[#{t/f/%Y$long:@ts}]" "[]"
 
 # T: expands its argument and then runs the result through strftime with the
 # current time.  A value with no strftime specifier is returned unchanged.
@@ -491,6 +512,9 @@ test_format "#{s/^x*/X/:@s}" "Xabcdefghij"
 test_format "#{s/$/X/:@s}" "abcdefghijX"
 test_format "#{s/x*//:@s}" "abcdefghij"
 test_format "#{s/x*/X/:@s}" "aXbXcXdXeXfXgXhXiXjX"
+# ^ matches only at the start, including after an alternation or in a group.
+test_format "#{s/^ +| +$//:@pad}" "ab"
+test_format "#{s/(^| )foo/X/:@ff}" "Xfoo"
 # An invalid regular expression leaves the text unchanged.
 test_format "#{s/[/X/:@s}" "abcdefghij"
 
@@ -542,15 +566,8 @@ assert_alive "verbose expansion"
 #
 # These need a fully controlled server so the set of sessions, windows and
 # panes (and their order) is known, so start from a clean server.  This must be
-# the last section as it discards the setup above. Wait for the old server to
-# go: one still exiting takes the next command with it.
-$TMUX kill-server 2>/dev/null
-_g=0
-until $TMUX ls 2>&1 | grep -qE 'no server running|No such file'; do
-	_g=$((_g + 1))
-	[ $_g -lt 400 ] || { echo "old server did not exit"; exit 1; }
-	sleep 0.05
-done
+# the last section as it discards the setup above.
+stop_server $TMUX || exit 1
 
 # Sessions, created in this order, so session ids (and hence creation order)
 # are zeta=$0, alpha=$1, mike=$2.

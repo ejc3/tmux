@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Exercise window-style and window-active-style, which set the default cell
 # (background) style for a window's panes. screen-redraw.c uses these for the
 # default grid cell of each pane (the active pane uses window-active-style, the
@@ -26,51 +28,16 @@ fail() {
 	exit 1
 }
 
-# settle: wait until the inner server has gone round its loop and the outer
-# pane has stopped changing (3 equal captures 0.05s apart, at most 5s).
-settle() {
-	$TMUX2 display -p x >/dev/null || exit 1
-	_prev=
-	_same=0
-	_i=0
-	while [ $_same -lt 3 ] && [ $_i -lt 100 ]; do
-		_cur=$($TMUX capturep -pe | cksum)
-		if [ "$_cur" = "$_prev" ]; then
-			_same=$((_same + 1))
-		else
-			_same=0
-		fi
-		_prev=$_cur
-		_i=$((_i + 1))
-		sleep 0.05
-	done
-}
-
-# compare <name>: wait until the outer pane matches the golden file.
 compare() {
 	if [ -n "$GENERATE" ]; then
-		settle
-		$TMUX capturep -pe >$TMP || exit 1
-		cp $TMP "$RESULTS/$1.result" || exit 1
+		sleep 1
+		$TMUX capturep -pe >"$TMP" || exit 1
+		cp "$TMP" "$RESULTS/$1.result" || exit 1
 		echo "generated $1"
-		return
+	else
+		wait_until capture_matches_file "$RESULTS/$1.result" "$TMP" $TMUX capturep -pe ||
+		    fail "scene $1 differs from $RESULTS/$1.result"
 	fi
-	_i=0
-	until $TMUX capturep -pe >$TMP && cmp -s $TMP "$RESULTS/$1.result"; do
-		_i=$((_i + 1))
-		[ $_i -ge 400 ] && fail "scene $1 differs from $RESULTS/$1.result"
-		sleep 0.05
-	done
-}
-
-# wait_attached: wait until the inner client has answered tmux's startup queries.
-wait_attached() {
-	_i=0
-	until [ -n "$($TMUX2 list-clients -F '#{client_termtype}' 2>/dev/null)" ]; do
-		_i=$((_i + 1))
-		[ $_i -ge 400 ] && fail "inner client did not attach"
-		sleep 0.05
-	done
 }
 
 new_scene() {
@@ -94,7 +61,7 @@ $TMUX set -g window-size manual || exit 1
 $TMUX set -g default-terminal "tmux-256color" || exit 1
 $TMUX send -l "$TMUX2 attach" || exit 1
 $TMUX send Enter || exit 1
-wait_attached
+sleep 1
 
 # Single pane with a window background style.
 new_scene

@@ -651,9 +651,9 @@ forward_pane_parsed(struct window_pane *wp)
 			c->tty.hist_cleared = gd->scroll_cleared;
 		}
 		if (SCREEN_IS_ALTERNATE(&wp->base))
-			c->tty.flags |= TTY_ALTSCREEN;
+			c->tty.wflags |= TTYW_ALTSCREEN;
 		else
-			c->tty.flags &= ~TTY_ALTSCREEN;
+			c->tty.wflags &= ~TTYW_ALTSCREEN;
 	}
 }
 

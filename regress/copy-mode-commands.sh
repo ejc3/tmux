@@ -1,5 +1,7 @@
 #!/bin/sh
 
+. ./regress-common.inc
+
 # Exercise the broad non-mouse copy-mode command surface: navigation, search,
 # jumps, state toggles, line/end-of-line copies, append, and pipe variants.
 
@@ -9,7 +11,7 @@ LC_ALL=C.UTF-8
 export PATH TERM LC_ALL
 
 [ -z "$TEST_TMUX" ] && TEST_TMUX=$(readlink -f ../tmux)
-DIR=$(mktemp -d) || exit 1
+DIR=$(test_tmpdir) || exit 1
 TMUX_TMPDIR=$DIR
 export TMUX_TMPDIR
 TMUX="$TEST_TMUX -Ltest$$ -f/dev/null"
@@ -22,7 +24,7 @@ fail()
 
 cleanup()
 {
-	$TMUX kill-server 2>/dev/null
+	stop_server $TMUX || exit 1
 	rm -rf "$DIR"
 }
 trap cleanup 0 1 15
@@ -96,9 +98,16 @@ for command in back-to-indentation bottom-line top-line middle-line \
 	x "$command"
 done
 x goto-line 15
+
+x search-backward-text ree
 x set-mark
 x cursor-down
+$TMUX resize-window -t copy:0 -x10 || exit 1
 x jump-to-mark
+mark=$($TMUX display-message -p -t copy:0 \
+    '#{copy_cursor_x}:#{copy_cursor_line}') || exit 1
+[ "$mark" = '2:three' ] || fail "mark after resize: '$mark'"
+$TMUX resize-window -t copy:0 -x40 || exit 1
 
 # OSC 133 prompt and output markers support shell-integration navigation.
 x history-top

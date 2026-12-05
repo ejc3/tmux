@@ -1,4 +1,4 @@
-/* $OpenBSD: window-tree.c,v 1.96 2026/08/25 07:23:30 nicm Exp $ */
+/* $OpenBSD: window-tree.c,v 1.103 2026/12/02 15:08:43 nicm Exp $ */
 
 /*
  * Copyright (c) 2017 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -42,10 +42,12 @@ static void		 window_tree_key(struct window_mode_entry *,
 		"#{?pane_marked,#[fg=thememagenta],}#{?pane_floating_flag,#[underscore],}" \
 		"#{pane_current_command}#[fg=themelightgrey]#{pane_flags}" \
 		"#{?#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}},: \"#{pane_title}\",}" \
+		"#{?pane_program_state, [#{pane_program_name} #{pane_program_state}],}" \
 	",window_format," \
 		"#{?window_marked_flag,#[fg=thememagenta],}" \
 		"#{window_name}#[fg=themelightgrey]#{window_flags}" \
 		"#{?#{&&:#{==:#{window_panes},1},#{&&:#{pane_title},#{!=:#{pane_title},#{host_short}}}},: \"#{pane_title}\",}" \
+		"#{?pane_program_state, [#{pane_program_name} #{pane_program_state}],}" \
 	"," \
 		"#[fg=themelightgrey]#{session_windows} windows" \
 		"#{?session_grouped, " \
@@ -135,6 +137,12 @@ struct window_tree_modedata {
 	u_int				  each;
 };
 
+struct window_tree_rename {
+	struct window_tree_modedata	*data;
+	enum window_tree_type		 type;
+	char				*command;
+};
+
 static enum sort_order window_tree_order_seq[] = {
 	SORT_INDEX,
 	SORT_NAME,
@@ -153,6 +161,12 @@ static const char *window_tree_pane_info_lines[] = {
 	"#{pane_title}",
 	"#[fg=themelightgrey]Command       #[#{E:tree-mode-border-style},acs]x#[default] "
 	"#{pane_current_command} #[fg=themelightgrey](PID #{pane_pid})#[default]",
+	"#[fg=themelightgrey]Program       #[#{E:tree-mode-border-style},acs]x#[default] "
+	"#{?pane_program_state,"
+	"#{?pane_program_name,#{pane_program_name} ,}"
+	"[#{pane_program_state}]"
+	"#{?pane_program_message,: #{pane_program_message},}"
+	",not set}",
 	"#[fg=themelightgrey]Path          #[#{E:tree-mode-border-style},acs]x#[default] "
 	"#{pane_current_path}",
 	"#[fg=themelightgrey]TTY           #[#{E:tree-mode-border-style},acs]x#[default] "
@@ -161,13 +175,22 @@ static const char *window_tree_pane_info_lines[] = {
 	"#{pane_x},#{pane_y} #{pane_width}x#{pane_height}",
 	"#[fg=themelightgrey]Mode          #[#{E:tree-mode-border-style},acs]x#[default] "
 	"#{?pane_in_mode,#{pane_mode},none}",
+	"#[fg=themelightgrey]Command Line  #[#{E:tree-mode-border-style},acs]x#[default] "
+	"#{?#{!=:#{pane_command_line},},#{pane_command_line},not set}",
+	"#[fg=themelightgrey]Command Start #[#{E:tree-mode-border-style},acs]x#[default] "
+	"#{?#{t:pane_command_start_time},#{t:pane_command_start_time},never}",
+	"#[fg=themelightgrey]Command End   #[#{E:tree-mode-border-style},acs]x#[default] "
+	"#{?#{t:pane_command_end_time},#{t:pane_command_end_time},never}"
+	"#{?#{!=:#{pane_command_status},}, "
+	"#[fg=themelightgrey](status #{pane_command_status})#[default],}",
 	"#[fg=themelightgrey]Flags         #[#{E:tree-mode-border-style},acs]x#[default] "
 	WINDOW_TREE_FLAG("active", "pane_active") " "
 	WINDOW_TREE_FLAG("zoomed", "window_zoomed_flag") " "
 	WINDOW_TREE_FLAG("marked", "pane_marked") " "
 	WINDOW_TREE_FLAG("sync", "pane_synchronized") " "
 	WINDOW_TREE_FLAG("dead", "pane_dead") " "
-	WINDOW_TREE_FLAG("piped", "pane_pipe"),
+	WINDOW_TREE_FLAG("piped", "pane_pipe") " "
+	WINDOW_TREE_FLAG("running", "pane_command_running"),
 };
 
 static const char *window_tree_window_info_lines[] = {
@@ -368,6 +391,7 @@ window_tree_build_window(struct session *s, struct winlink *wl,
 			continue;
 		window_tree_build_pane(s, wl, l[i], modedata, mti);
 	}
+	free(l);
 	if (found == 0) {
 		window_tree_free_item(item);
 		data->item_size--;
@@ -419,6 +443,7 @@ window_tree_build_session(struct session *s, void *modedata,
 		    filter))
 			empty++;
 	}
+	free(l);
 	if (empty == n) {
 		window_tree_free_item(item);
 		data->item_size--;
@@ -456,6 +481,7 @@ window_tree_build(void *modedata, struct sort_criteria *sort_crit,
 		}
 		window_tree_build_session(s, modedata, sort_crit, filter);
 	}
+	free(l);
 
 	switch (data->type) {
 	case WINDOW_TREE_NONE:
@@ -1067,6 +1093,9 @@ window_tree_sort(struct sort_criteria *sort_crit)
 
 static const char* window_tree_help_lines[] = {
 	"#[fg=themelightgrey]"
+	"          R #[#{E:tree-mode-border-style},acs]x#[default] "
+	"Rename selected item or pane title",
+	"#[fg=themelightgrey]"
 	"      Enter #[#{E:tree-mode-border-style},acs]x#[default] Choose selected item",
 	"#[fg=themelightgrey]"
 	"       S-Up #[#{E:tree-mode-border-style},acs]x#[default] Swap current and previous window",
@@ -1138,6 +1167,7 @@ window_tree_init(struct window_mode_entry *wme,
 		data->command = xstrdup(args_string(args, 0));
 	data->squash_groups = !args_has(args, 'G');
 	data->hide_preview_this_pane = args_has(args, 'h');
+	data->preview_is_info = args_has(args, 'i');
 	if (args_has(args, 'y'))
 		data->prompt_flags = PROMPT_ACCEPT;
 
@@ -1146,7 +1176,11 @@ window_tree_init(struct window_mode_entry *wme,
 	    window_tree_get_key, window_tree_swap, window_tree_sort,
 	    window_tree_help, data, window_tree_menu_items, &s);
 	mode_tree_zoom(data->data, args);
-	mode_tree_view_name(data->data, "preview");
+
+	if (data->preview_is_info)
+		mode_tree_view_name(data->data, "info");
+	else
+		mode_tree_view_name(data->data, "preview");
 
 	mode_tree_build(data->data);
 	mode_tree_draw(data->data);
@@ -1224,17 +1258,17 @@ window_tree_get_target(struct window_tree_itemdata *item,
 	case WINDOW_TREE_SESSION:
 		if (s == NULL)
 			break;
-		xasprintf(&target, "=%s:", s->name);
+		xasprintf(&target, "$%u:", s->id);
 		break;
 	case WINDOW_TREE_WINDOW:
 		if (s == NULL || wl == NULL)
 			break;
-		xasprintf(&target, "=%s:%u.", s->name, wl->idx);
+		xasprintf(&target, "$%u:%u.", s->id, wl->idx);
 		break;
 	case WINDOW_TREE_PANE:
 		if (s == NULL || wl == NULL || wp == NULL)
 			break;
-		xasprintf(&target, "=%s:%u.%%%u", s->name, wl->idx, wp->id);
+		xasprintf(&target, "$%u:%u.%%%u", s->id, wl->idx, wp->id);
 		break;
 	}
 	if (target == NULL)
@@ -1302,6 +1336,90 @@ window_tree_command_free(void *modedata)
 }
 
 static void
+window_tree_rename_free(void *arg)
+{
+	struct window_tree_rename	*rename = arg;
+
+	window_tree_destroy(rename->data);
+	free(rename->command);
+	free(rename);
+}
+
+static enum prompt_result
+window_tree_rename_callback(struct client *c, void *arg, const char *s,
+    __unused enum prompt_key_result key)
+{
+	struct window_tree_rename	*rename = arg;
+	struct window_tree_modedata	*data = rename->data;
+	char				*name, *command, *error;
+	enum cmd_parse_status		 status;
+
+	if (s == NULL ||
+	    data->dead ||
+	    (*s == '\0' && rename->type != WINDOW_TREE_PANE)) {
+		return (PROMPT_CLOSE);
+	}
+
+	name = args_escape(s);
+	xasprintf(&command, "%s %s", rename->command, name);
+	free(name);
+	status = cmd_parse_and_append(command, NULL, c, NULL, &error);
+	free(command);
+	if (status == CMD_PARSE_ERROR) {
+		cmdq_append(c, cmdq_get_error(error));
+		free(error);
+	}
+
+	data->references++;
+	cmdq_append(c, cmdq_get_callback(window_tree_command_done, data));
+	return (PROMPT_CLOSE);
+}
+
+static void
+window_tree_rename(struct window_tree_modedata *data, struct client *c,
+    struct window_tree_itemdata *item)
+{
+	struct window_tree_rename	*rename;
+	struct session			*s;
+	struct winlink			*wl;
+	struct window_pane		*wp;
+	const char			*prompt, *input;
+	char				*command;
+
+	window_tree_pull_item(item, &s, &wl, &wp);
+	if (wp == NULL)
+		return;
+	switch (item->type) {
+	case WINDOW_TREE_SESSION:
+		prompt = "(session name) ";
+		input = s->name;
+		xasprintf(&command, "rename-session -nt $%u --", s->id);
+		break;
+	case WINDOW_TREE_WINDOW:
+		prompt = "(window name) ";
+		input = wl->window->name;
+		xasprintf(&command, "rename-window -nt @%u --", wl->window->id);
+		break;
+	case WINDOW_TREE_PANE:
+		prompt = "(pane title) ";
+		input = wp->base.title;
+		xasprintf(&command, "select-pane -nt %%%u -T", wp->id);
+		break;
+	default:
+		return;
+	}
+
+	rename = xmalloc(sizeof *rename);
+	rename->data = data;
+	rename->type = item->type;
+	rename->command = command;
+	data->references++;
+	mode_tree_set_prompt(data->data, c, prompt, input,
+	    PROMPT_TYPE_COMMAND, PROMPT_NOFORMAT,
+	    window_tree_rename_callback, window_tree_rename_free, rename);
+}
+
+static void
 window_tree_kill_each(__unused void *modedata, void *itemdata,
     __unused struct client *c, __unused key_code key)
 {
@@ -1344,12 +1462,10 @@ window_tree_kill_current_callback(struct client *c, void *modedata,
 	if (tolower((u_char) s[0]) != 'y' || s[1] != '\0')
 		return (PROMPT_CLOSE);
 
+	data->references++;
 	window_tree_kill_each(data, mode_tree_get_current(mtd), c, KEYC_NONE);
 	server_renumber_all();
-
-	data->references++;
 	cmdq_append(c, cmdq_get_callback(window_tree_command_done, data));
-
 	return (PROMPT_CLOSE);
 }
 
@@ -1365,12 +1481,10 @@ window_tree_kill_tagged_callback(struct client *c, void *modedata,
 	if (tolower((u_char) s[0]) != 'y' || s[1] != '\0')
 		return (PROMPT_CLOSE);
 
+	data->references++;
 	mode_tree_each_tagged(mtd, window_tree_kill_each, c, KEYC_NONE, 1);
 	server_renumber_all();
-
-	data->references++;
 	cmdq_append(c, cmdq_get_callback(window_tree_command_done, data));
-
 	return (PROMPT_CLOSE);
 }
 
@@ -1453,6 +1567,8 @@ window_tree_key(struct window_mode_entry *wme, struct client *c,
 
 	item = mode_tree_get_current(data->data);
 	finished = mode_tree_key(data->data, c, &key, m, &x, &y);
+	if (data->dead)
+		return;
 
 again:
 	if (item != (new_item = mode_tree_get_current(data->data))) {
@@ -1465,6 +1581,9 @@ again:
 	}
 
 	switch (key) {
+	case 'R':
+		window_tree_rename(data, c, item);
+		break;
 	case '<':
 		data->offset--;
 		break;

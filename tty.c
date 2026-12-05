@@ -1,4 +1,4 @@
-/* $OpenBSD: tty.c,v 1.485 2026/10/07 07:34:59 nicm Exp $ */
+/* $OpenBSD: tty.c,v 1.511 2026/12/04 13:51:23 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -21,6 +21,7 @@
 
 #include <netinet/in.h>
 
+#include <ctype.h>
 #include <curses.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -42,10 +43,12 @@ static int	tty_rewrap(struct tty *, const struct tty_ctx *, u_int, u_int,
 		    u_int);
 static void	tty_pay_scroll(struct tty *);
 static void	tty_start_timer_callback(int, short, void *);
+static void	tty_start_start_timer(struct tty *);
+static int	tty_block_maybe(struct tty *, int);
 static void	tty_clipboard_query_callback(int, short, void *);
-static void	tty_set_italics(struct tty *);
 static void	tty_extended_keys(struct tty *);
 static void	tty_graphemes(struct tty *);
+static void	tty_send_size_query(struct tty *, int);
 static int	tty_try_colour(struct tty *, int, const char *);
 static void	tty_force_cursor_colour(struct tty *, int);
 static void	tty_cursor_pane(struct tty *, const struct tty_ctx *, u_int,
@@ -59,6 +62,7 @@ static void	tty_check_bg(struct tty *, struct colour_palette *,
 		    struct grid_cell *);
 static void	tty_check_us(struct tty *, struct colour_palette *,
 		    struct grid_cell *);
+static void	tty_check_ncv(struct tty *, struct grid_cell *);
 static int	tty_map_theme_colour(struct tty *, int);
 static void	tty_colours_fg(struct tty *, const struct grid_cell *);
 static void	tty_colours_bg(struct tty *, const struct grid_cell *);
@@ -75,23 +79,22 @@ static void	tty_emulate_repeat(struct tty *, enum tty_code_code,
 		    enum tty_code_code, u_int);
 static void	tty_draw_pane(struct tty *, const struct tty_ctx *, u_int);
 
-#ifdef ENABLE_SIXEL
-static void	tty_write_one(void (*)(struct tty *, const struct tty_ctx *),
-		    struct client *, struct tty_ctx *);
-#endif
-
 #define tty_use_margin(tty) \
 	(tty->term->flags & TERM_DECSLRM)
 #define tty_full_width(tty, ctx) \
 	((ctx)->xoff == 0 && (ctx)->sx >= (tty)->sx)
 
 #define TTY_BLOCK_INTERVAL (100000 /* 100 milliseconds */)
+#define TTY_BLOCK_GRACE (10000 /* 10 milliseconds */)
 #define TTY_BLOCK_START(tty) (1 + ((tty)->sx * (tty)->sy) * 8)
 #define TTY_BLOCK_STOP(tty) (1 + ((tty)->sx * (tty)->sy) / 8)
 #define TTY_BLOCK_LIMIT(tty) (1024 * 1024 + TTY_BLOCK_START(tty))
 
 #define TTY_QUERY_TIMEOUT 5
 #define TTY_REQUEST_LIMIT 30
+
+#define TTY_KITTY_GRAPHICS_QUERY \
+	"\033_Gi=31,s=1,v=1,a=q,t=d,f=24,o=z;eJxjYGAAAAADAAE=\033\\"
 
 static struct tty_style_ctx tty_default_style_ctx = {
 	&grid_default_cell, NULL, 0, NULL
@@ -130,6 +133,16 @@ tty_init(struct tty *tty, struct client *c)
 	return (0);
 }
 
+static void
+tty_send_size_query(struct tty *tty, int apply)
+{
+	tty_puts(tty, "\033[18t\033[14t");
+	tty->flags |= (TTY_WINSZQUERY|TTY_WINSZPIXELS);
+	if (apply)
+		tty->flags |= TTY_WINSZAPPLY;
+	tty_start_start_timer(tty);
+}
+
 void
 tty_resize(struct tty *tty)
 {
@@ -151,13 +164,13 @@ tty_resize(struct tty *tty)
 		} else
 			ypixel = ws.ws_ypixel / sy;
 
+#ifdef ENABLE_IMAGES
 		if ((xpixel == 0 || ypixel == 0) &&
-		    tty->out != NULL &&
-		    !(tty->flags & TTY_WINSIZEQUERY) &&
-		    (tty->term->flags & TERM_VT100LIKE)) {
-			tty_puts(tty, "\033[18t\033[14t");
-			tty->flags |= TTY_WINSIZEQUERY;
-		}
+		    (tty->flags & TTY_STARTED) &&
+		    !(tty->flags & (TTY_WINSZQUERY|TTY_WINSZPIXELS)) &&
+		    (tty->term->flags & TERM_VT100LIKE))
+			tty_send_size_query(tty, 0);
+#endif
 	} else {
 		sx = 80;
 		sy = 24;
@@ -170,13 +183,22 @@ tty_resize(struct tty *tty)
 	tty_invalidate(tty);
 }
 
-void
+int
 tty_set_size(struct tty *tty, u_int sx, u_int sy, u_int xpixel, u_int ypixel)
 {
+	if (tty->sx == sx &&
+	    tty->sy == sy &&
+	    tty->xpixel == xpixel &&
+	    tty->ypixel == ypixel)
+		return (0);
 	tty->sx = sx;
 	tty->sy = sy;
 	tty->xpixel = xpixel;
 	tty->ypixel = ypixel;
+#ifdef ENABLE_IMAGES
+	image_tty_size_changed(tty);
+#endif
+	return (1);
 }
 
 static void
@@ -211,6 +233,12 @@ tty_timer_callback(__unused int fd, __unused short events, void *data)
 	struct client	*c = tty->client;
 	struct timeval	 tv = { .tv_usec = TTY_BLOCK_INTERVAL };
 
+	if (tty->flags & TTY_GRACE) {
+		tty->flags &= ~TTY_GRACE;
+		tty_block_maybe(tty, 1);
+		return;
+	}
+
 	log_debug("%s: %zu discarded", c->name, tty->discarded);
 
 	c->flags |= CLIENT_ALLREDRAWFLAGS;
@@ -218,7 +246,6 @@ tty_timer_callback(__unused int fd, __unused short events, void *data)
 
 	if (tty->discarded < TTY_BLOCK_STOP(tty)) {
 		tty->flags &= ~TTY_BLOCK;
-		kgfx_client_sync(c);
 		tty_invalidate(tty);
 		return;
 	}
@@ -239,10 +266,11 @@ tty_block_start(struct tty *tty)
 	log_debug("%s: can't keep up, %zu discarded", c->name, size);
 
 	evbuffer_drain(tty->out, size);
+	free(tty->program_status_last);
+	tty->program_status_last = NULL;
 	c->discarded += size;
 	c->redraw = 0;
 	tty->exempt = 0;
-	kgfx_client_dropped(c);
 
 	/* Lines counted as reaching the terminal may be among what went. */
 	tty_history_lost(tty);
@@ -252,22 +280,34 @@ tty_block_start(struct tty *tty)
 }
 
 static int
-tty_block_maybe(struct tty *tty)
+tty_block_maybe(struct tty *tty, int expired)
 {
 	struct client	*c = tty->client;
 	size_t		 size = EVBUFFER_LENGTH(tty->out);
+	struct timeval	 grace = { .tv_usec = TTY_BLOCK_GRACE };
 
 	if (size == 0)
 		tty->flags &= ~TTY_NOBLOCK;
-	else if (tty->flags & TTY_NOBLOCK)
+	if ((tty->flags & (TTY_NOBLOCK|TTY_NOBACKOFF)) ||
+	    size < TTY_BLOCK_START(tty) ||
+	    c->redraw > 0) {
+		if (tty->flags & TTY_GRACE) {
+			tty->flags &= ~TTY_GRACE;
+			evtimer_del(&tty->timer);
+		}
 		return (0);
+	}
 
-	/* Images do not count: kgfx.c keeps them within a budget. */
-	if (size - kgfx_client_queued(c) < TTY_BLOCK_START(tty))
+	if (tty->flags & TTY_BLOCK)
+		return (1);
+	if (!expired) {
+		if (~tty->flags & TTY_GRACE) {
+			tty->flags |= TTY_GRACE;
+			evtimer_add(&tty->timer, &grace);
+		}
 		return (0);
-
-	if (~tty->flags & TTY_BLOCK)
-		tty_block_start(tty);
+	}
+	tty_block_start(tty);
 	return (1);
 }
 
@@ -288,7 +328,6 @@ tty_block_limit(struct tty *tty)
 	if (tty->flags & TTY_BLOCK)
 		return;
 	exempt = (c->redraw > tty->exempt) ? c->redraw : tty->exempt;
-	exempt += kgfx_client_queued(c);
 	if (size < exempt || size - exempt < TTY_BLOCK_LIMIT(tty))
 		return;
 	tty_block_start(tty);
@@ -298,7 +337,7 @@ tty_block_limit(struct tty *tty)
  * What is queued for the terminal up to here is one long write that must
  * arrive whole: it is not a sign of the terminal being behind.
  */
-static void
+void
 tty_no_block(struct tty *tty)
 {
 	tty->flags |= TTY_NOBLOCK;
@@ -326,9 +365,8 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
 			c->redraw -= nwrite;
 		log_debug("%s: waiting for redraw, %zu bytes left", c->name,
 		    c->redraw);
-	} else if (tty_block_maybe(tty))
+	} else if (tty_block_maybe(tty, 0))
 		return;
-	kgfx_client_written(c);
 
 	if (EVBUFFER_LENGTH(tty->out) != 0)
 		event_add(&tty->event_out, NULL);
@@ -347,7 +385,15 @@ tty_open(struct tty *tty, char **cause)
 	}
 	tty->flags |= TTY_OPENED;
 
-	tty->flags &= ~(TTY_NOCURSOR|TTY_FREEZE|TTY_BLOCK|TTY_TIMER);
+#ifdef ENABLE_IMAGES
+	image_tty_update(tty);
+#endif
+
+	tty->flags &= ~(TTY_NOCURSOR|TTY_FREEZE|TTY_BLOCK|TTY_TIMER|TTY_GRACE);
+	if (options_get_number(global_options, "disable-backoff"))
+		tty->flags |= TTY_NOBACKOFF;
+	else
+		tty->flags &= ~TTY_NOBACKOFF;
 
 	event_set(&tty->event_in, c->fd, EV_PERSIST|EV_READ,
 	    tty_read_callback, tty);
@@ -370,18 +416,11 @@ tty_open(struct tty *tty, char **cause)
 	return (0);
 }
 
-/*
- * No more answers to tmux's requests are waited for. Answers to programs held
- * until the terminal said whether it has kitty graphics go.
- */
+/* No more answers to tmux's requests are waited for. */
 static void
 tty_all_requests(struct tty *tty)
 {
-	int	kgfx = (tty->flags & TTY_HAVEKGFX);
-
 	tty->flags |= TTY_ALL_REQUEST_FLAGS;
-	if (!kgfx)
-		kgfx_known(tty->client);
 }
 
 static void
@@ -396,7 +435,11 @@ tty_start_timer_callback(__unused int fd, __unused short events, void *data)
 		tty_update_features(tty);
 	tty_all_requests(tty);
 
+	if (tty->flags & TTY_WINSZQUERY)
+		log_debug("%s: size query timed out", c->name);
+
 	tty->flags &= ~(TTY_WAITBG|TTY_WAITFG);
+	tty->flags &= ~(TTY_WINSZQUERY|TTY_WINSZPIXELS|TTY_WINSZAPPLY);
 }
 
 static void
@@ -406,7 +449,6 @@ tty_start_start_timer(struct tty *tty)
 	struct timeval	 tv = { .tv_sec = TTY_QUERY_TIMEOUT };
 
 	log_debug("%s: start timer started", c->name);
-	evtimer_del(&tty->start_timer);
 	evtimer_add(&tty->start_timer, &tv);
 }
 
@@ -460,11 +502,8 @@ tty_start_tty(struct tty *tty)
 	}
 	if (tty_term_has(tty->term, TTYC_ENBP))
 		tty_putcode(tty, TTYC_ENBP);
-
-	if (tty->term->flags & TERM_VT100LIKE) {
-		/* Subscribe to theme changes and request theme now. */
+	if (tty->term->flags & TERM_VT100LIKE)
 		tty_puts(tty, "\033[?2031h\033[?996n");
-	}
 
 	/* Stopping the terminal popped the kitty keyboard flags. */
 	if ((tty->term->flags & TERM_KKEYS) &&
@@ -475,7 +514,7 @@ tty_start_tty(struct tty *tty)
 	tty_start_start_timer(tty);
 
 	tty->flags |= TTY_STARTED;
-	tty->flags &= ~(TTY_ALTSCREEN|TTY_HISTWRITTEN);
+	tty->wflags &= ~(TTYW_ALTSCREEN|TTYW_HISTWRITTEN);
 	tty_invalidate(tty);
 
 	if (tty->ccolour != -1)
@@ -484,45 +523,57 @@ tty_start_tty(struct tty *tty)
 	tty->mouse_drag_flag = 0;
 	tty->mouse_drag_update = NULL;
 	tty->mouse_drag_release = NULL;
-
-	/* Images made while it was stopped. */
-	kgfx_client_sync(c);
+	tty->mouse_scrolling_flag = 0;
+	tty->mouse_slider_mpos = -1;
+	tty->mouse_last_pane = -1;
+	tty->mouse_last_modifiers = -1;
 }
 
 void
 tty_send_requests(struct tty *tty)
 {
-	if (~tty->flags & TTY_STARTED)
+	struct tty_term	*term = tty->term;
+	int		 flags = tty->flags;
+
+	if (~flags & TTY_STARTED)
 		return;
 
-	if (tty->term->flags & TERM_VT100LIKE) {
-		/*
-		 * The kitty graphics query goes before DA1: a terminal that
-		 * answers DA1 first does not have the protocol.
-		 */
-		if (~tty->flags & TTY_HAVEKGFX) {
-			tty_puts(tty, "\033_Gi=4294967295,s=1,v=1,a=q,t=d,"
-			    "f=24;AAAA\033\\");
-		}
-		if (~tty->flags & TTY_HAVEDA)
-			tty_puts(tty, "\033[c");
-		if (~tty->flags & TTY_HAVEDA2)
-			tty_puts(tty, "\033[>c");
-		if (~tty->flags & TTY_HAVEXDA)
-			tty_puts(tty, "\033[>q");
-		if (~tty->flags & TTY_HAVESYNC)
-			tty_puts(tty, "\033[?2026$p");
-		if (~tty->flags & TTY_HAVEKKEYS)
-			tty_puts(tty, "\033[?u");
-		if (~tty->flags & TTY_HAVEPIXELS)
-			tty_puts(tty, "\033[?1016$p");
-		if (~tty->flags & TTY_HAVEGRAPHEMES)
-			tty_puts(tty, "\033[?2027$p");
+	if (~term->flags & TERM_VT100LIKE) {
+		tty->flags |= TTY_ALL_REQUEST_FLAGS;
+		tty->last_requests = time(NULL);
+		return;
+	}
 
-		tty_puts(tty, "\033]10;?\033\\\033]11;?\033\\");
-		tty->flags |= (TTY_WAITBG|TTY_WAITFG);
-	} else
-		tty_all_requests(tty);
+	if (~flags & TTY_HAVEDA2)
+		tty_puts(tty, "\033[>c");
+	if (~flags & TTY_HAVEXDA)
+		tty_puts(tty, "\033[>q");
+	if (~flags & TTY_HAVESYNC)
+		tty_puts(tty, "\033[?2026$p");
+	if (~flags & TTY_HAVEPROGRAMSTATUS)
+		tty_puts(tty, "\033]7501;?\033\\");
+	if (~flags & TTY_HAVEKKEYS)
+		tty_puts(tty, "\033[?u");
+	if (~flags & TTY_HAVEPIXELS)
+		tty_puts(tty, "\033[?1016$p");
+	if (~flags & TTY_HAVEGRAPHEMES)
+		tty_puts(tty, "\033[?2027$p");
+
+#ifdef ENABLE_IMAGES
+	if (tty_term_flag(term, TTYC_XT) && (~flags & TTY_HAVEKITTYGRAPHICS))
+		tty_puts(tty, TTY_KITTY_GRAPHICS_QUERY);
+	else
+		tty->flags |= TTY_HAVEKITTYGRAPHICS;
+#else
+	tty->flags |= TTY_HAVEKITTYGRAPHICS;
+#endif
+
+	tty_puts(tty, "\033]10;?\033\\\033]11;?\033\\");
+	tty->flags |= (TTY_WAITBG|TTY_WAITFG);
+
+	/* Primary DA marks the end of the startup requests. */
+	if (~flags & TTY_HAVEDA)
+		tty_puts(tty, "\033[c");
 	tty->last_requests = time(NULL);
 }
 
@@ -557,7 +608,7 @@ tty_stop_tty(struct tty *tty)
 {
 	struct client	*c = tty->client;
 	struct winsize	 ws;
-	int		 forwarding;
+	int		 forwarding, reset_pointer;
 
 	if (!(tty->flags & TTY_STARTED))
 		return;
@@ -574,19 +625,18 @@ tty_stop_tty(struct tty *tty)
 	tty_history_lost(tty);
 	tty->hist_wrapped = 0;
 
+	reset_pointer = (tty->pointer != NULL);
+	free(tty->pointer);
+	tty->pointer = NULL;
+
 	evtimer_del(&tty->start_timer);
 	evtimer_del(&tty->clipboard_timer);
-
-	/*
-	 * Answers held until the terminal says whether it has kitty graphics
-	 * go now, as far as is known; the question is asked again when the
-	 * terminal starts.
-	 */
-	if (~tty->flags & TTY_HAVEKGFX)
-		kgfx_known(c);
+	free(tty->program_status_last);
+	tty->program_status_last = NULL;
+	tty->flags &= ~(TTY_WINSZQUERY|TTY_WINSZPIXELS|TTY_WINSZAPPLY);
 
 	event_del(&tty->timer);
-	tty->flags &= ~TTY_BLOCK;
+	tty->flags &= ~(TTY_BLOCK|TTY_GRACE);
 
 	event_del(&tty->event_in);
 	event_del(&tty->event_out);
@@ -603,8 +653,8 @@ tty_stop_tty(struct tty *tty)
 
 	if (forwarding)
 		tty_raw(tty, FORWARD_RESET);
-	if (tty->flags & TTY_OWESCROLL) {
-		tty->flags &= ~TTY_OWESCROLL;
+	if (tty->wflags & TTYW_OWESCROLL) {
+		tty->wflags &= ~TTYW_OWESCROLL;
 		tty_raw(tty, "\r\n");
 	}
 	if (c->pointer != NULL) {
@@ -613,6 +663,8 @@ tty_stop_tty(struct tty *tty)
 		free(c->pointer);
 		c->pointer = NULL;
 	}
+	if (tty->term->flags & TERM_PROGRAMSTATUS)
+		tty_raw(tty, "\033]7501;state=clear\033\\");
 	tty_raw(tty, tty_term_string_ii(tty->term, TTYC_CSR, 0, ws.ws_row - 1));
 	if (tty_acs_needed(tty))
 		tty_raw(tty, tty_term_string(tty->term, TTYC_RMACS));
@@ -634,6 +686,8 @@ tty_stop_tty(struct tty *tty)
 		tty_raw(tty, "\033[?1000l\033[?1002l\033[?1003l");
 		tty_raw(tty, "\033[?1006l\033[?1005l");
 	}
+	if (reset_pointer)
+		tty_raw(tty, tty_term_string_s(tty->term, TTYC_SPT, ""));
 	if (tty_term_has(tty->term, TTYC_DSBP))
 		tty_raw(tty, tty_term_string(tty->term, TTYC_DSBP));
 
@@ -653,6 +707,10 @@ tty_stop_tty(struct tty *tty)
 		tty->flags &= ~TTY_GRAPHEMES;
 	}
 
+#ifdef ENABLE_IMAGES
+	image_tty_free(tty, 1);
+#endif
+
 	if (tty_use_margin(tty))
 		tty_raw(tty, tty_term_string(tty->term, TTYC_DSMG));
 
@@ -660,9 +718,9 @@ tty_stop_tty(struct tty *tty)
 	 * Leave the alternate screen if a full-window pane put us there (see
 	 * server_client_check_redraw), so the terminal is not left in it.
 	 */
-	if (tty->flags & TTY_ALTSCREEN) {
+	if (tty->wflags & TTYW_ALTSCREEN) {
 		tty_raw(tty, tty_term_string(tty->term, TTYC_RMCUP));
-		tty->flags &= ~TTY_ALTSCREEN;
+		tty->wflags &= ~TTYW_ALTSCREEN;
 	}
 	if (clear_on_attach)
 		tty_raw(tty, tty_term_string(tty->term, TTYC_RMCUP));
@@ -681,8 +739,12 @@ tty_close(struct tty *tty)
 	if (event_initialized(&tty->key_timer))
 		evtimer_del(&tty->key_timer);
 	tty_stop_tty(tty);
+	tty->flags &= ~TTY_HAVEPROGRAMSTATUS;
 
 	if (tty->flags & TTY_OPENED) {
+#ifdef ENABLE_IMAGES
+		image_tty_free(tty, 0);
+#endif
 		evbuffer_free(tty->in);
 		event_del(&tty->event_in);
 		evbuffer_free(tty->out);
@@ -699,6 +761,9 @@ void
 tty_free(struct tty *tty)
 {
 	tty_close(tty);
+#ifdef ENABLE_IMAGES
+	image_tty_free(tty, 0);
+#endif
 }
 
 /*
@@ -736,9 +801,16 @@ void
 tty_update_features(struct tty *tty)
 {
 	struct client	*c = tty->client;
+	int		 changed = 0;
 
-	if (tty_apply_features(tty->term))
+	if (tty_apply_features(tty->term)) {
 		tty_term_apply_overrides(tty->term);
+		changed = 1;
+	}
+#ifdef ENABLE_IMAGES
+	if (image_tty_update(tty))
+		changed = 1;
+#endif
 
 	if (tty_use_margin(tty))
 		tty_putcode(tty, TTYC_ENMG);
@@ -749,13 +821,10 @@ tty_update_features(struct tty *tty)
 	tty_graphemes(tty);
 	tty_puts(tty, tty_term_string(tty->term, TTYC_ENESC));
 
-	/*
-	 * Features might have changed since the first draw during attach. For
-	 * example, this happens when DA responses are received.
-	 */
-	server_redraw_client(c);
-
-	tty_invalidate(tty);
+	if (changed) {
+		server_redraw_client(c);
+		tty_invalidate(tty);
+	}
 }
 
 void
@@ -864,7 +933,7 @@ tty_forward(struct tty *tty, const u_char *buf, size_t len)
 	/* The program's attributes are the terminal's now; tmux resets them
 	 * with tty_invalidate when it draws again (forward_stop). */
 	memcpy(&tty->cell, &grid_default_cell, sizeof tty->cell);
-	tty->flags &= ~(TTY_OWESCROLL|TTY_WRAPNEXT|TTY_WRAPPED0);
+	tty->wflags &= ~(TTYW_OWESCROLL|TTYW_WRAPNEXT|TTYW_WRAPPED0);
 	tty->cx = tty->cy = UINT_MAX;
 	tty->rupper = tty->rleft = UINT_MAX;
 	tty->rlower = tty->rright = UINT_MAX;
@@ -890,10 +959,10 @@ tty_putc(struct tty *tty, u_char ch)
 	} else
 		tty_add(tty, &ch, 1);
 
-	tty->flags &= ~TTY_WRAPPED0;
+	tty->wflags &= ~TTYW_WRAPPED0;
 	if (ch >= 0x20 && ch != 0x7f) {
 		if (tty->cx >= tty->sx) {
-			tty->flags &= ~(TTY_OWESCROLL|TTY_WRAPNEXT);
+			tty->wflags &= ~(TTYW_OWESCROLL|TTYW_WRAPNEXT);
 			tty->cx = 1;
 			if (tty->cy != tty->rlower)
 				tty->cy++;
@@ -919,9 +988,9 @@ tty_putn(struct tty *tty, const void *buf, size_t len, u_int width)
 		len = tty->sx - tty->cx - 1;
 
 	tty_add(tty, buf, len);
-	tty->flags &= ~TTY_WRAPPED0;
+	tty->wflags &= ~TTYW_WRAPPED0;
 	if (tty->cx + width > tty->sx) {
-		tty->flags &= ~(TTY_OWESCROLL|TTY_WRAPNEXT);
+		tty->wflags &= ~(TTYW_OWESCROLL|TTYW_WRAPNEXT);
 		tty->cx = (tty->cx + width) - tty->sx;
 		if (tty->cx > tty->sx)
 			tty->cx = tty->cy = UINT_MAX;
@@ -929,21 +998,6 @@ tty_putn(struct tty *tty, const void *buf, size_t len, u_int width)
 			tty->cy++;
 	} else
 		tty->cx += width;
-}
-
-static void
-tty_set_italics(struct tty *tty)
-{
-	const char	*s;
-
-	if (tty_term_has(tty->term, TTYC_SITM)) {
-		s = options_get_string(global_options, "default-terminal");
-		if (strcmp(s, "screen") != 0 && strncmp(s, "screen-", 7) != 0) {
-			tty_putcode(tty, TTYC_SITM);
-			return;
-		}
-	}
-	tty_putcode(tty, TTYC_SMSO);
 }
 
 void
@@ -969,9 +1023,12 @@ tty_notify(struct tty *tty, const char *s)
 	tty_puts(tty, "\033\\");
 }
 
-/* Set the mouse pointer shape (OSC 22); NULL for the terminal's own. */
+/*
+ * Set the mouse pointer shape a program in a pane asked for (OSC 22); NULL for
+ * the terminal's own.
+ */
 void
-tty_set_pointer(struct tty *tty, const char *name)
+tty_set_pane_pointer(struct tty *tty, const char *name)
 {
 	if (~tty->term->flags & TERM_POINTER)
 		return;
@@ -991,6 +1048,38 @@ tty_set_path(struct tty *tty, const char *title)
 	tty_putcode(tty, TTYC_SWD);
 	tty_puts(tty, title);
 	tty_putcode(tty, TTYC_FSL);
+}
+
+void
+tty_set_pointer(struct tty *tty, const char *shape)
+{
+	const char	*cp;
+
+	if (!tty_term_has(tty->term, TTYC_SPT) || *shape == '\0')
+		return;
+	for (cp = shape; *cp != '\0'; cp++) {
+		if (!isalnum((u_char)*cp) && *cp != '-' && *cp != '_')
+			return;
+	}
+	if (tty->pointer != NULL && strcmp(tty->pointer, shape) == 0)
+		return;
+	free(tty->pointer);
+	tty->pointer = xstrdup(shape);
+	tty_putcode_s(tty, TTYC_SPT, shape);
+}
+
+void
+tty_reset_pointer(struct tty *tty)
+{
+	if (tty->pointer == NULL)
+		return;
+	tty_putcode_s(tty, TTYC_SPT, "");
+	free(tty->pointer);
+	tty->pointer = NULL;
+
+	/* A shape from a pane is sent again by server_client_set_pointer. */
+	free(tty->client->pointer);
+	tty->client->pointer = NULL;
 }
 
 static void
@@ -1124,7 +1213,7 @@ tty_update_mode(struct tty *tty, int mode, struct screen *s)
 		mode &= ~MODE_CURSOR_BLINKING;
 
 	changed = mode ^ tty->mode;
-	if (log_get_level() != 0 && changed != 0) {
+	if (changed != 0) {
 		log_debug("%s: current mode %s", c->name,
 		    screen_mode_to_string(tty->mode));
 		log_debug("%s: setting mode %s", c->name,
@@ -1160,6 +1249,10 @@ tty_update_mode(struct tty *tty, int mode, struct screen *s)
 			tty_puts(tty, "\033[?1000h\033[?1002h");
 		else if (mode & MODE_MOUSE_STANDARD)
 			tty_puts(tty, "\033[?1000h");
+		if ((mode & ALL_MOUSE_MODES) &&
+		    tty->pointer != NULL &&
+		    tty_term_has(term, TTYC_SPT))
+			tty_putcode_s(tty, TTYC_SPT, tty->pointer);
 	}
 	tty->mode = mode;
 }
@@ -1176,11 +1269,53 @@ tty_emulate_repeat(struct tty *tty, enum tty_code_code code,
 	}
 }
 
+static int
+tty_try_repeat(struct tty *tty, u_char c, u_int n)
+{
+	u_int	m = n, right = tty->sx;
+
+	if (n < 6 ||
+	    (tty->cell.attr & GRID_ATTR_CHARSET) ||
+	    !tty_term_has(tty->term, TTYC_REP))
+		return (0);
+
+	if ((tty->term->flags & TERM_NOAM) &&
+	    tty->cy == tty->sy - 1 &&
+	    tty->cx + n == tty->sx)
+		return (0);
+
+	if (tty_use_margin(tty) && tty->rright < right)
+		right = tty->rright + 1;
+	if (tty->cx >= right || n > right - tty->cx)
+		return (0);
+
+	if (n == right - tty->cx)
+		m--;
+	tty_putcode_ii(tty, TTYC_REP, c, m);
+	tty->cx += m;
+	if (m != n)
+		tty_putc(tty, c);
+	return (1);
+}
+
 void
 tty_repeat_space(struct tty *tty, u_int n)
 {
 	static char s[500];
 
+	switch (n) {
+	case 0:
+		return;
+	case 1:
+		tty_putc(tty, ' ');
+		return;
+	case 2:
+		tty_putn(tty, "  ", 2, 2);
+		return;
+	}
+
+	if (tty_try_repeat(tty, ' ', n))
+		return;
 	if (*s != ' ')
 		memset(s, ' ', sizeof s);
 
@@ -1199,7 +1334,11 @@ tty_window_bigger(struct tty *tty)
 	struct client	*c = tty->client;
 	struct window	*w = c->session->curw->window;
 
-	return (tty->sx < w->sx || tty->sy - status_line_size(c) < w->sy);
+	if (tty->sx - status_side_size(c) < w->sx)
+		return (1);
+	if (tty->sy - status_line_size(c) < w->sy)
+		return (1);
+	return (0);
 }
 
 /* What offset should this window be drawn at? */
@@ -1221,11 +1360,12 @@ tty_window_offset1(struct tty *tty, u_int *ox, u_int *oy, u_int *sx, u_int *sy)
 	struct client		*c = tty->client;
 	struct window		*w = c->session->curw->window;
 	struct window_pane	*wp = w->active;
-	u_int			 cx, cy, lines;
+	u_int			 cx, cy, lines, side;
 
 	lines = status_line_size(c);
+	side = status_side_size(c);
 
-	if (tty->sx >= w->sx && tty->sy - lines >= w->sy) {
+	if (tty->sx - side >= w->sx && tty->sy - lines >= w->sy) {
 		*ox = 0;
 		*oy = 0;
 		*sx = w->sx;
@@ -1235,7 +1375,7 @@ tty_window_offset1(struct tty *tty, u_int *ox, u_int *oy, u_int *sx, u_int *sy)
 		return (0);
 	}
 
-	*sx = tty->sx;
+	*sx = tty->sx - side;
 	*sy = tty->sy - lines;
 
 	if (c->pan_window == w) {
@@ -1417,19 +1557,19 @@ tty_clamp_line(struct tty *tty, const struct tty_ctx *ctx, u_int px, u_int py,
 		*rx = nx;
 	} else if (xoff < (int)ctx->wox && xoff + nx > ctx->wox + ctx->wsx) {
 		/* Both left and right not visible. */
-		*i = ctx->wox;
-		*x = 0;
+		*i = ctx->wox - xoff;
+		*x = ctx->xoff - ctx->rxoff;
 		*rx = ctx->wsx;
 	} else if (xoff < (int)ctx->wox) {
 		/* Left not visible. */
-		*i = ctx->wox - (ctx->xoff + px);
-		*x = 0;
+		*i = ctx->wox - xoff;
+		*x = ctx->xoff - ctx->rxoff;
 		*rx = nx - *i;
 	} else {
 		/* Right not visible. */
 		*i = 0;
 		*x = (ctx->xoff + px) - ctx->wox;
-		*rx = ctx->wsx - *x;
+		*rx = ctx->wox + ctx->wsx - xoff;
 	}
 	if (*rx > nx)
 		fatalx("%s: x too big, %u > %u", __func__, *rx, nx);
@@ -1438,9 +1578,9 @@ tty_clamp_line(struct tty *tty, const struct tty_ctx *ctx, u_int px, u_int py,
 }
 
 /* Clear a line. */
-static void
+void
 tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
-    u_int px, u_int nx, u_int bg)
+    u_int px, u_int nx, u_int bg, int wrapped)
 {
 	struct client		*c = tty->client;
 
@@ -1450,21 +1590,23 @@ tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
 	if (nx == 0)
 		return;
 
-	/* If genuine BCE is available, can try escape sequences. */
-	if (!tty_fake_bce(tty, defaults, bg)) {
-		/*
-		 * The whole line the terminal is waiting to wrap at the end
-		 * of: EL 2 there, without moving the cursor, which would end
-		 * the wait - the next character may still wrap from this line.
-		 * Not while a scroll is owed: this line is not scrolled in yet.
-		 */
-		if (px == 0 && nx >= tty->sx && py == tty->cy &&
-		    tty->cx >= tty->sx && (~tty->flags & TTY_OWESCROLL) &&
-		    (tty->term->flags & TERM_VT100LIKE)) {
-			tty_puts(tty, "\033[2K");
-			return;
-		}
+	/*
+	 * The whole line the terminal is waiting to wrap at the end of: EL 2
+	 * there, without moving the cursor, which would end the wait - the
+	 * next character may still wrap from this line. Not while a scroll is
+	 * owed: this line is not scrolled in yet.
+	 */
+	if (!wrapped &&
+	    px == 0 && nx >= tty->sx && py == tty->cy &&
+	    tty->cx >= tty->sx && (~tty->wflags & TTYW_OWESCROLL) &&
+	    (tty->term->flags & TERM_VT100LIKE) &&
+	    !tty_fake_bce(tty, defaults, bg)) {
+		tty_puts(tty, "\033[2K");
+		return;
+	}
 
+	/* If genuine BCE is available, can try escape sequences. */
+	if (!wrapped && nx >= 10 && !tty_fake_bce(tty, defaults, bg)) {
 		/* Off the end of the line, use EL if available. */
 		if (px + nx >= tty->sx && tty_term_has(tty->term, TTYC_EL)) {
 			tty_cursor(tty, px, py);
@@ -1488,7 +1630,8 @@ tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
 	}
 
 	/* Couldn't use an escape sequence, use spaces. */
-	tty_cursor(tty, px, py);
+	if (px != 0 || !wrapped)
+		tty_cursor(tty, px, py);
 	tty_repeat_space(tty, nx);
 }
 
@@ -1507,7 +1650,7 @@ tty_wrap_into(struct tty *tty, const struct tty_ctx *ctx, u_int py)
 	struct grid	*gd;
 
 	if (s == NULL || py == 0 || clear_on_attach ||
-	    (tty->flags & TTY_ALTSCREEN) || (tty->term->flags & TERM_NOAM))
+	    (tty->wflags & TTYW_ALTSCREEN) || (tty->term->flags & TERM_NOAM))
 		return;
 	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) || !tty_full_width(tty, ctx) ||
 	    ctx->xoff != 0)
@@ -1522,7 +1665,7 @@ tty_wrap_into(struct tty *tty, const struct tty_ctx *ctx, u_int py)
 	tty_putc(tty, ' ');
 	tty_putc(tty, '\r');
 	tty->cx = 0;
-	tty->flags |= TTY_WRAPPED0;
+	tty->wflags |= TTYW_WRAPPED0;
 }
 
 /* Clear a line, adjusting to visible part of pane. */
@@ -1538,7 +1681,7 @@ tty_clear_pane_line(struct tty *tty, const struct tty_ctx *ctx, u_int py,
 	if (tty_clamp_line(tty, ctx, px, py, nx, &l, &x, &rx, &ry)) {
 		if (px == 0)
 			tty_wrap_into(tty, ctx, py);
-		tty_clear_line(tty, &ctx->defaults, ry, x, rx, bg);
+		tty_clear_line(tty, &ctx->defaults, ry, x, rx, bg, 0);
 	}
 }
 
@@ -1560,19 +1703,19 @@ tty_clamp_area(struct tty *tty, const struct tty_ctx *ctx, u_int px, u_int py,
 		*rx = nx;
 	} else if (xoff < ctx->wox && xoff + nx > ctx->wox + ctx->wsx) {
 		/* Both left and right not visible. */
-		*i = ctx->wox;
-		*x = 0;
+		*i = ctx->wox - xoff;
+		*x = ctx->xoff - ctx->rxoff;
 		*rx = ctx->wsx;
 	} else if (xoff < ctx->wox) {
 		/* Left not visible. */
-		*i = ctx->wox - (ctx->xoff + px);
-		*x = 0;
+		*i = ctx->wox - xoff;
+		*x = ctx->xoff - ctx->rxoff;
 		*rx = nx - *i;
 	} else {
 		/* Right not visible. */
 		*i = 0;
 		*x = (ctx->xoff + px) - ctx->wox;
-		*rx = ctx->wsx - *x;
+		*rx = ctx->wox + ctx->wsx - xoff;
 	}
 	if (*rx > nx)
 		fatalx("%s: x too big, %u > %u", __func__, *rx, nx);
@@ -1627,7 +1770,7 @@ tty_clear_area(struct tty *tty, const struct tty_ctx *ctx, u_int py,
 	 * lines scrolled off the top of a region at the top of the screen
 	 * (xterm, iTerm2), putting what was erased into its scrollback.
 	 */
-	scroll = (py != 0 || (tty->flags & TTY_ALTSCREEN) || clear_on_attach);
+	scroll = (py != 0 || (tty->wflags & TTYW_ALTSCREEN) || clear_on_attach);
 
 	/* Nothing to clear. */
 	if (nx == 0 || ny == 0)
@@ -1689,7 +1832,7 @@ tty_clear_area(struct tty *tty, const struct tty_ctx *ctx, u_int py,
 
 	/* Couldn't use an escape sequence, loop over the lines. */
 	for (yy = py; yy < py + ny; yy++)
-		tty_clear_line(tty, defaults, yy, px, nx, bg);
+		tty_clear_line(tty, defaults, yy, px, nx, bg, 0);
 }
 
 /* Clear an area in a pane. */
@@ -1765,60 +1908,6 @@ tty_check_codeset(struct tty *tty, const struct grid_cell *gc)
 	memset(new.data.data, '_', new.data.size);
 	return (&new);
 }
-
-#ifdef ENABLE_SIXEL
-/* Update context for client. */
-static int
-tty_set_client_cb(struct tty_ctx *ttyctx, struct client *c)
-{
-	struct window_pane	*wp = ttyctx->arg;
-
-	if (c->session->curw->window != wp->window)
-		return (0);
-	if (wp->layout_cell == NULL)
-		return (0);
-
-	if (tty_window_offset(&c->tty, &ttyctx->wox, &ttyctx->woy, &ttyctx->wsx,
-	    &ttyctx->wsy))
-		ttyctx->flags |= TTY_CTX_WINDOW_BIGGER;
-	else
-		ttyctx->flags &= ~TTY_CTX_WINDOW_BIGGER;
-
-	ttyctx->yoff = ttyctx->ryoff = wp->yoff;
-	if (status_at_line(c) == 0)
-		ttyctx->yoff += status_line_size(c);
-
-	return (1);
-}
-
-void
-tty_draw_images(struct client *c, struct window_pane *wp)
-{
-	struct image	*im;
-	struct tty_ctx	 ttyctx;
-
-	TAILQ_FOREACH(im, &wp->screen->images, entry) {
-		memset(&ttyctx, 0, sizeof ttyctx);
-
-		/* Set the client independent properties. */
-		ttyctx.ocx = im->px;
-		ttyctx.ocy = im->py;
-
-		ttyctx.orlower = wp->screen->rlower;
-		ttyctx.orupper = wp->screen->rupper;
-
-		ttyctx.xoff = ttyctx.rxoff = wp->xoff;
-		ttyctx.sx = wp->sx;
-		ttyctx.sy = wp->sy;
-
-		ttyctx.image = im;
-		ttyctx.arg = wp;
-		ttyctx.set_client_cb = tty_set_client_cb;
-		ttyctx.flags |= TTY_CTX_INVISIBLE_PANES;
-		tty_write_one(tty_cmd_sixelimage, c, &ttyctx);
-	}
-}
-#endif
 
 void
 tty_sync_start(struct tty *tty)
@@ -1897,19 +1986,6 @@ tty_write(void (*cmdfn)(struct tty *, const struct tty_ctx *),
 		}
 	}
 }
-
-#ifdef ENABLE_SIXEL
-/* Only write to the incoming tty instead of every client. */
-static void
-tty_write_one(void (*cmdfn)(struct tty *, const struct tty_ctx *),
-    struct client *c, struct tty_ctx *ctx)
-{
-	if (ctx->set_client_cb == NULL)
-		return;
-	if ((ctx->set_client_cb(ctx, c)) == 1)
-		cmdfn(&c->tty, ctx);
-}
-#endif
 
 void
 tty_cmd_insertcharacter(struct tty *tty, const struct tty_ctx *ctx)
@@ -2056,10 +2132,12 @@ tty_cmd_reverseindex(struct tty *tty, const struct tty_ctx *ctx)
 	    !tty_term_has(tty->term, TTYC_RIN)) ||
 	    ctx->sx == 1 ||
 	    ctx->sy == 1) {
+		redraw_scroll_result(tty, ctx, 1);
 		tty_redraw_region(tty, ctx);
 		return;
 	}
 
+	redraw_scroll_result(tty, ctx, 0);
 	tty_default_attributes(tty, ctx->bg, &ctx->style_ctx);
 
 	tty_region_pane(tty, ctx, ctx->orupper, ctx->orlower);
@@ -2070,6 +2148,10 @@ tty_cmd_reverseindex(struct tty *tty, const struct tty_ctx *ctx)
 		tty_putcode(tty, TTYC_RI);
 	else
 		tty_putcode_i(tty, TTYC_RIN, 1);
+#ifdef ENABLE_IMAGES
+	image_scroll(tty, ctx->xoff, ctx->yoff + ctx->orupper, ctx->sx,
+	    ctx->orlower - ctx->orupper + 1, -1);
+#endif
 }
 
 void
@@ -2084,10 +2166,12 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
 	    !tty_term_has(tty->term, TTYC_CSR) ||
 	    ctx->sx == 1 ||
 	    ctx->sy == 1) {
+		redraw_scroll_result(tty, ctx, 1);
 		tty_redraw_region(tty, ctx);
 		return;
 	}
 
+	redraw_scroll_result(tty, ctx, 0);
 	tty_default_attributes(tty, ctx->bg, &ctx->style_ctx);
 
 	tty_region_pane(tty, ctx, ctx->orupper, ctx->orlower);
@@ -2109,6 +2193,10 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
 		tty_cursor_pane(tty, ctx, ctx->ocx, ctx->ocy);
 
 	tty_putc(tty, '\n');
+#ifdef ENABLE_IMAGES
+	image_scroll(tty, ctx->xoff, ctx->yoff + ctx->orupper, ctx->sx,
+	    ctx->orlower - ctx->orupper + 1, 1);
+#endif
 }
 
 void
@@ -2122,15 +2210,17 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
 	    !tty_term_has(tty->term, TTYC_CSR) ||
 	    ctx->sx == 1 ||
 	    ctx->sy == 1) {
+		redraw_scroll_result(tty, ctx, 1);
 		tty_redraw_region(tty, ctx);
 		return;
 	}
 
+	redraw_scroll_result(tty, ctx, 0);
 	tty_count_history(tty, ctx);
 
 	/* A scroll still owed happens first. */
 	tty_pay_scroll(tty);
-	tty->flags &= ~TTY_WRAPPED0;
+	tty->wflags &= ~TTYW_WRAPPED0;
 
 	/*
 	 * A line wrapping from the bottom row, and the terminal is waiting to
@@ -2153,7 +2243,7 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
 	    ((ctx->flags & TTY_CTX_WRAPWIDE) && tty->cx == tty->sx - 1))) {
 		log_debug("%s: scroll left to the wrap at %u", __func__,
 		    tty->cy);
-		tty->flags |= TTY_OWESCROLL;
+		tty->wflags |= TTYW_OWESCROLL;
 		return;
 	}
 
@@ -2176,6 +2266,10 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
 			tty_cursor(tty, 0, tty->cy);
 		tty_putcode_i(tty, TTYC_INDN, ctx->n);
 	}
+#ifdef ENABLE_IMAGES
+	image_scroll(tty, ctx->xoff, ctx->yoff + ctx->orupper, ctx->sx,
+	    ctx->orlower - ctx->orupper + 1, ctx->n);
+#endif
 }
 
 void
@@ -2191,10 +2285,12 @@ tty_cmd_scrolldown(struct tty *tty, const struct tty_ctx *ctx)
 	    !tty_term_has(tty->term, TTYC_RIN)) ||
 	    ctx->sx == 1 ||
 	    ctx->sy == 1) {
+		redraw_scroll_result(tty, ctx, 1);
 		tty_redraw_region(tty, ctx);
 		return;
 	}
 
+	redraw_scroll_result(tty, ctx, 0);
 	tty_default_attributes(tty, ctx->bg, &ctx->style_ctx);
 
 	tty_region_pane(tty, ctx, ctx->orupper, ctx->orlower);
@@ -2207,6 +2303,10 @@ tty_cmd_scrolldown(struct tty *tty, const struct tty_ctx *ctx)
 		for (i = 0; i < ctx->n; i++)
 			tty_putcode(tty, TTYC_RI);
 	}
+#ifdef ENABLE_IMAGES
+	image_scroll(tty, ctx->xoff, ctx->yoff + ctx->orupper, ctx->sx,
+	    ctx->orlower - ctx->orupper + 1, -(int)ctx->n);
+#endif
 }
 
 /*
@@ -2366,8 +2466,8 @@ tty_cmd_cells(struct tty *tty, const struct tty_ctx *ctx)
 		return;
 
 	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) &&
-	    (ctx->xoff + ctx->ocx < ctx->wox ||
-	    ctx->xoff + ctx->ocx + n > ctx->wox + ctx->wsx)) {
+	    (ctx->rxoff + ctx->ocx < ctx->wox ||
+	    ctx->rxoff + ctx->ocx + n > ctx->wox + ctx->wsx)) {
 		if ((~ctx->flags & TTY_CTX_WRAPPED) ||
 		    !tty_full_width(tty, ctx) ||
 		    (tty->term->flags & TERM_NOAM) ||
@@ -2422,58 +2522,6 @@ tty_cmd_rawstring(struct tty *tty, const struct tty_ctx *ctx)
 	tty_no_block(tty);
 	tty_invalidate(tty);
 }
-
-#ifdef ENABLE_SIXEL
-void
-tty_cmd_sixelimage(struct tty *tty, const struct tty_ctx *ctx)
-{
-	struct image		*im = ctx->image;
-	struct sixel_image	*si = im->data;
-	struct sixel_image	*new;
-	char			*data;
-	size_t			 size;
-	u_int			 cx = ctx->ocx, cy = ctx->ocy, sx, sy;
-	u_int			 i, j, x, y, rx, ry;
-	int			 fallback = 0;
-
-	if ((~tty->term->flags & TERM_SIXEL) &&
-            !tty_term_has(tty->term, TTYC_SXL))
-		fallback = 1;
-	if (tty->xpixel == 0 || tty->ypixel == 0)
-		fallback = 1;
-
-	sixel_size_in_cells(si, &sx, &sy);
-	log_debug("%s: image is %ux%u", __func__, sx, sy);
-	if (!tty_clamp_area(tty, ctx, cx, cy, sx, sy, &i, &j, &x, &y, &rx, &ry))
-		return;
-	log_debug("%s: clamping to %u,%u-%u,%u", __func__, i, j, rx, ry);
-
-	if (fallback == 1) {
-		data = xstrdup(im->fallback);
-		size = strlen(data);
-	} else {
-		new = sixel_scale(si, tty->xpixel, tty->ypixel, i, j, rx, ry, 0);
-		if (new == NULL)
-			return;
-
-		data = sixel_print(new, si, &size);
-	}
-	if (data != NULL) {
-		log_debug("%s: %zu bytes: %s", __func__, size, data);
-		tty_region_off(tty);
-		tty_margin_off(tty);
-		tty_cursor(tty, x, y);
-
-		tty_add(tty, data, size);
-		tty_no_block(tty);
-		tty_invalidate(tty);
-		free(data);
-	}
-
-	if (fallback == 0)
-		sixel_free(new);
-}
-#endif
 
 void
 tty_cmd_syncstart(struct tty *tty, const struct tty_ctx *ctx)
@@ -2616,7 +2664,7 @@ tty_invalidate(struct tty *tty)
 
 	if (tty->flags & TTY_STARTED)
 		tty_pay_scroll(tty);
-	tty->flags &= ~TTY_OWESCROLL;
+	tty->wflags &= ~TTYW_OWESCROLL;
 	memcpy(&tty->cell, &grid_default_cell, sizeof tty->cell);
 	memcpy(&tty->last_cell, &grid_default_cell, sizeof tty->last_cell);
 
@@ -2710,10 +2758,11 @@ tty_margin_off(struct tty *tty)
 static void
 tty_margin_pane(struct tty *tty, const struct tty_ctx *ctx)
 {
+	u_int	xoff = ctx->xoff - ctx->rxoff;
 	int	l, r;
 
-	l = ctx->xoff - ctx->wox;
-	r = ctx->xoff + ctx->sx - 1 - ctx->wox;
+	l = ctx->rxoff - ctx->wox;
+	r = ctx->rxoff + ctx->sx - 1 - ctx->wox;
 
 	if (l < 0)
 		l = 0;
@@ -2724,7 +2773,7 @@ tty_margin_pane(struct tty *tty, const struct tty_ctx *ctx)
 	if (r > (int)ctx->wsx)
 		r = ctx->wsx;
 
-	tty_margin(tty, l, r);
+	tty_margin(tty, xoff + l, xoff + r);
 }
 
 /* Set margin at absolute position. */
@@ -2772,7 +2821,7 @@ tty_cursor_pane_unless_wrap(struct tty *tty, const struct tty_ctx *ctx,
 	 * wrap - the bottom row itself, which the wrap scrolls up.
 	 */
 	next = (ctx->yoff + cy == tty->cy + 1 && tty->cy != tty->rlower);
-	owed = ((tty->flags & TTY_OWESCROLL) && ctx->yoff + cy == tty->cy &&
+	owed = ((tty->wflags & TTYW_OWESCROLL) && ctx->yoff + cy == tty->cy &&
 	    tty->cy == tty->rlower);
 	if ((~ctx->flags & TTY_CTX_WRAPPED) ||
 	    !tty_full_width(tty, ctx) ||
@@ -2792,7 +2841,7 @@ tty_cursor_pane_unless_wrap(struct tty *tty, const struct tty_ctx *ctx,
 	} else {
 		/* Setting the character's attributes must not pay the scroll. */
 		if (owed)
-			tty->flags |= TTY_WRAPNEXT;
+			tty->wflags |= TTYW_WRAPNEXT;
 		log_debug("%s: will wrap at %u,%u", __func__, tty->cx, tty->cy);
 	}
 }
@@ -2817,13 +2866,13 @@ tty_rewrap(struct tty *tty, const struct tty_ctx *ctx, u_int cx, u_int cy,
 	if ((~ctx->flags & TTY_CTX_WRAPPED) || s == NULL || cx != 0 || cy == 0)
 		return (0);
 	if (!tty_full_width(tty, ctx) || ctx->xoff != 0 ||
-	    (tty->term->flags & TERM_NOAM) || (tty->flags & TTY_ALTSCREEN) ||
+	    (tty->term->flags & TERM_NOAM) || (tty->wflags & TTYW_ALTSCREEN) ||
 	    clear_on_attach)
 		return (0);
 	gd = s->grid;
 	if (~grid_get_line(gd, gd->hsize + cy - 1)->flags & GRID_LINE_WRAPPED)
 		return (0);
-	if ((tty->flags & TTY_WRAPPED0) && tty->cx == 0 &&
+	if ((tty->wflags & TTYW_WRAPPED0) && tty->cx == 0 &&
 	    tty->cy == ctx->yoff + cy - ctx->woy)
 		return (1);	/* the terminal wrapped into it already */
 
@@ -2907,7 +2956,7 @@ tty_history_adopt(struct tty *tty, struct window_pane *wp)
 	tty->hist_seen = gd->scroll_view;
 	tty->hist_gen = gd->scroll_generation;
 	tty->hist_cleared = gd->scroll_cleared;
-	tty->flags |= TTY_HISTWRITTEN;
+	tty->wflags |= TTYW_HISTWRITTEN;
 }
 
 /*
@@ -2988,7 +3037,7 @@ tty_count_history(struct tty *tty, const struct tty_ctx *ctx)
 		return;
 	if (tty->hist_pane != wp->id)
 		return;
-	if (tty->flags & (TTY_BLOCK|TTY_ALTSCREEN))
+	if ((tty->flags & TTY_BLOCK) || (tty->wflags & TTYW_ALTSCREEN))
 		return;
 	gd = wp->base.grid;
 	if (!tty_history_step(tty, wp, ctx->n)) {
@@ -3027,7 +3076,7 @@ tty_cmd_clearhistory(struct tty *tty, const struct tty_ctx *ctx)
 	if (wp == NULL || ctx->s != &wp->base || tty->hist_pane != wp->id)
 		return;
 	gd = wp->base.grid;
-	if ((tty->flags & (TTY_BLOCK|TTY_ALTSCREEN)) ||
+	if (((tty->flags & TTY_BLOCK) || (tty->wflags & TTYW_ALTSCREEN)) ||
 	    !tty_term_has(tty->term, TTYC_E3) ||
 	    tty->hist_cleared + 1 != gd->scroll_cleared)
 		return;		/* tty_history_step finds it was not cleared */
@@ -3270,7 +3319,7 @@ tty_catch_up_history(struct tty *tty, struct window_pane *wp)
 
 	if (SCREEN_IS_ALTERNATE(&wp->base))
 		return (1);
-	if (tty->flags & (TTY_ALTSCREEN|TTY_BLOCK))
+	if ((tty->flags & TTY_BLOCK) || (tty->wflags & TTYW_ALTSCREEN))
 		return (1);
 	/*
 	 * The painting would scroll a floating pane over this one away: wait
@@ -3372,7 +3421,7 @@ tty_sync_history(struct tty *tty, struct window_pane *wp)
 	if (!tty_pane_is_terminal(tty, wp)) {
 		/* What is drawn now may scroll into the scrollback. */
 		tty_history_lost(tty);
-		tty->flags |= TTY_HISTWRITTEN;
+		tty->wflags |= TTYW_HISTWRITTEN;
 		return (0);
 	}
 	/*
@@ -3381,13 +3430,13 @@ tty_sync_history(struct tty *tty, struct window_pane *wp)
 	 * the redraw after.
 	 */
 	if (SCREEN_IS_ALTERNATE(&wp->base) ||
-	    (tty->flags & (TTY_ALTSCREEN|TTY_BLOCK)) || tty_pane_covered(wp))
+	    ((tty->flags & TTY_BLOCK) || (tty->wflags & TTYW_ALTSCREEN)) || tty_pane_covered(wp))
 		return (tty->hist_pane == wp->id);
 	if (tty->hist_pane == wp->id && tty_catch_up_history(tty, wp))
 		return (1);
 
 	lines = options_get_number(wp->window->options, "scroll-replay");
-	if (lines == 0 || ((tty->flags & TTY_HISTWRITTEN) &&
+	if (lines == 0 || ((tty->wflags & TTYW_HISTWRITTEN) &&
 	    !tty_term_has(tty->term, TTYC_E3))) {
 		tty_history_adopt(tty, wp);
 		return (0);
@@ -3396,12 +3445,12 @@ tty_sync_history(struct tty *tty, struct window_pane *wp)
 	n = gd->hsize;
 	first = (n > lines) ? n - lines : 0;
 	log_debug("%s: %s %%%u %u lines%s", __func__, tty->client->name,
-	    wp->id, n - first, (tty->flags & TTY_HISTWRITTEN) ? ", erased" : "");
+	    wp->id, n - first, (tty->wflags & TTYW_HISTWRITTEN) ? ", erased" : "");
 
 	tty_region_off(tty);
 	tty_margin_off(tty);
 	tty_reset(tty);
-	if (tty->flags & TTY_HISTWRITTEN) {
+	if (tty->wflags & TTYW_HISTWRITTEN) {
 		tty_putcode(tty, TTYC_CLEAR);
 		tty_putcode(tty, TTYC_E3);
 	} else if (tty_term_has(tty->term, TTYC_ED)) {
@@ -3452,7 +3501,7 @@ tty_forget_wraps(struct tty *tty, struct window_pane *wp, int ours)
 
 	if (wp == NULL || SCREEN_IS_ALTERNATE(&wp->base))
 		return;
-	if (tty->flags & (TTY_ALTSCREEN|TTY_BLOCK))
+	if ((tty->flags & TTY_BLOCK) || (tty->wflags & TTYW_ALTSCREEN))
 		return;
 	if (!tty_pane_is_terminal(tty, wp) || !tty_term_has(tty->term, TTYC_ED))
 		return;
@@ -3502,14 +3551,14 @@ tty_forget_wraps(struct tty *tty, struct window_pane *wp, int ours)
 static void
 tty_pay_scroll(struct tty *tty)
 {
-	if (~tty->flags & TTY_OWESCROLL)
+	if (~tty->wflags & TTYW_OWESCROLL)
 		return;
-	tty->flags &= ~(TTY_OWESCROLL|TTY_WRAPNEXT);
+	tty->wflags &= ~(TTYW_OWESCROLL|TTYW_WRAPNEXT);
 	log_debug("%s: at %u", __func__, tty->cy);
 	tty_reset(tty);
 	if (tty->cx >= tty->sx) {
 		tty_add(tty, " \r", 2);
-		tty->flags |= TTY_WRAPPED0;
+		tty->wflags |= TTYW_WRAPPED0;
 	} else
 		tty_add(tty, "\r\n", 2);
 	tty->cx = 0;
@@ -3549,7 +3598,7 @@ tty_cursor(struct tty *tty, u_int cx, u_int cy)
 		return;
 	tty_pay_scroll(tty);
 	if (cx != tty->cx || cy != tty->cy)
-		tty->flags &= ~TTY_WRAPPED0;
+		tty->wflags &= ~TTYW_WRAPPED0;
 
 	thisx = tty->cx;
 	thisy = tty->cy;
@@ -3786,20 +3835,93 @@ tty_dim_default_colour(struct tty *tty, int c, int foreground)
 	return (c);
 }
 
+static void
+tty_check_ncv(struct tty *tty, struct grid_cell *gc)
+{
+	int	n;
+
+	if (COLOUR_DEFAULT(gc->fg) && COLOUR_DEFAULT(gc->bg))
+		return;
+
+	n = tty_term_number(tty->term, TTYC_NCV);
+	if (n & 2)
+		gc->attr &= ~GRID_ATTR_ALL_UNDERSCORE;
+	if (n & 4)
+		gc->attr &= ~GRID_ATTR_REVERSE;
+	if (n & 8)
+		gc->attr &= ~GRID_ATTR_BLINK;
+	if (n & 16)
+		gc->attr &= ~GRID_ATTR_DIM;
+	if (n & 32)
+		gc->attr &= ~GRID_ATTR_BRIGHT;
+	if (n & 64)
+		gc->attr &= ~GRID_ATTR_HIDDEN;
+	if (n & 256)
+		gc->attr &= ~GRID_ATTR_CHARSET;
+	if (n & 32768)
+		gc->attr &= ~GRID_ATTR_ITALICS;
+}
+
+/* Append an SGR parameter. */
+static char *
+tty_attributes_append(char *s, u_int n)
+{
+	*s++ = '0' + n / 10;
+	*s++ = '0' + n % 10;
+	*s++ = ';';
+	return (s);
+}
+
+/* Turn off attributes with an SGR sequence. */
+static void
+tty_attributes_off(struct tty *tty, u_int removed)
+{
+	char	buf[32], *s = buf;
+
+	*s++ = '\033';
+	*s++ = '[';
+
+	if (removed & (GRID_ATTR_BRIGHT|GRID_ATTR_DIM)) {
+		s = tty_attributes_append(s, 22);
+		removed |= GRID_ATTR_BRIGHT|GRID_ATTR_DIM;
+	}
+	if (removed & GRID_ATTR_ALL_UNDERSCORE) {
+		s = tty_attributes_append(s, 24);
+		removed |= GRID_ATTR_ALL_UNDERSCORE;
+	}
+
+	if (removed & GRID_ATTR_ITALICS)
+		s = tty_attributes_append(s, 23);
+	if (removed & GRID_ATTR_BLINK)
+		s = tty_attributes_append(s, 25);
+	if (removed & GRID_ATTR_REVERSE)
+		s = tty_attributes_append(s, 27);
+	if (removed & GRID_ATTR_HIDDEN)
+		s = tty_attributes_append(s, 28);
+	if (removed & GRID_ATTR_STRIKETHROUGH)
+		s = tty_attributes_append(s, 29);
+
+	s[-1] = 'm';
+	tty_add(tty, buf, s - buf);
+	tty->cell.attr &= ~removed;
+}
+
 void
 tty_attributes(struct tty *tty, const struct grid_cell *gc,
     const struct tty_style_ctx *style_ctx)
 {
+	struct tty_term		*term = tty->term;
 	struct grid_cell	*tc = &tty->cell, gc2;
 	struct colour_palette	*palette;
-	int			 changed;
+	int			 c, changed, reset = term->separate_reset;
+	u_int			 removed;
 
 	/*
 	 * A scroll left to a wrap is paid before attributes are set for what
 	 * follows, which paying would reset - unless what follows is the
 	 * character that wraps.
 	 */
-	if ((tty->flags & (TTY_OWESCROLL|TTY_WRAPNEXT)) == TTY_OWESCROLL)
+	if ((tty->wflags & (TTYW_OWESCROLL|TTYW_WRAPNEXT)) == TTYW_OWESCROLL)
 		tty_pay_scroll(tty);
 
 	/* Use default style if not given. */
@@ -3816,12 +3938,24 @@ tty_attributes(struct tty *tty, const struct grid_cell *gc,
 		if (gc2.bg == 8)
 			gc2.bg = style_ctx->defaults->bg;
 		if (palette != NULL) {
-			changed = colour_palette_get(palette, gc2.fg);
+			/*
+			 * If bold uses bright colours, look up the bright
+			 * foreground before applying the palette and dimming.
+			 */
+			c = gc2.fg;
+			if (c < 8 &&
+			    gc2.attr & GRID_ATTR_BRIGHT &&
+			    !tty_term_has(tty->term, TTYC_NOBR))
+				c += 90;
+			changed = colour_palette_get(palette, c);
 			if (changed != -1)
 				gc2.fg = changed;
 			changed = colour_palette_get(palette, gc2.bg);
 			if (changed != -1)
 				gc2.bg = changed;
+			changed = colour_palette_get(palette, gc2.us);
+			if (changed != -1)
+				gc2.us = changed;
 		}
 	}
 	gc2.fg = tty_map_theme_colour(tty, gc2.fg);
@@ -3865,19 +3999,28 @@ tty_attributes(struct tty *tty, const struct grid_cell *gc,
 	tty_check_fg(tty, palette, &gc2);
 	tty_check_bg(tty, palette, &gc2);
 	tty_check_us(tty, palette, &gc2);
+	tty_check_ncv(tty, &gc2);
 
-	/*
-	 * If any bits are being cleared or the underline colour is now default,
-	 * reset everything.
-	 */
-	if ((tc->attr & ~gc2.attr) || (tc->us != gc2.us && gc2.us == 0))
+	/* Use a full reset if required or to replace SGR 39 and 22. */
+	removed = tc->attr & ~gc2.attr;
+	if ((removed & ~reset) || (tc->us != gc2.us && gc2.us == 0))
+		tty_reset(tty);
+	else if ((removed & (GRID_ATTR_BRIGHT|GRID_ATTR_DIM)) &&
+	    !COLOUR_DEFAULT(tc->fg) &&
+	    COLOUR_DEFAULT(gc2.fg) &&
+	    COLOUR_DEFAULT(gc2.bg) &&
+	    COLOUR_DEFAULT(gc2.us) &&
+	    gc2.attr == 0 &&
+	    tc->link == 0)
 		tty_reset(tty);
 
-	/*
-	 * Set the colours. This may call tty_reset() (so it comes next) and
-	 * may add to (NOT remove) the desired attributes.
-	 */
+	/* Set the colours, which may also reset the attributes. */
 	tty_colours(tty, &gc2);
+
+	/* Clear any remaining attributes that are no longer needed. */
+	removed &= tc->attr;
+	if (removed != 0)
+		tty_attributes_off(tty, removed);
 
 	/* Filter out attribute bits already set. */
 	changed = gc2.attr & ~tc->attr;
@@ -3889,7 +4032,7 @@ tty_attributes(struct tty *tty, const struct grid_cell *gc,
 	if (changed & GRID_ATTR_DIM)
 		tty_putcode(tty, TTYC_DIM);
 	if (changed & GRID_ATTR_ITALICS)
-		tty_set_italics(tty);
+		tty_putcode(tty, term->italics);
 	if (changed & GRID_ATTR_ALL_UNDERSCORE) {
 		/*
 		 * A terminal without styled underlines still gets an
@@ -4127,7 +4270,7 @@ tty_check_bg(struct tty *tty, struct colour_palette *palette,
 }
 
 static void
-tty_check_us(__unused struct tty *tty, struct colour_palette *palette,
+tty_check_us(struct tty *tty, struct colour_palette *palette,
     struct grid_cell *gc)
 {
 	int	c;
@@ -4381,8 +4524,64 @@ tty_clipboard_query(struct tty *tty)
 }
 
 void
+tty_size_query(struct tty *tty)
+{
+	if (!(tty->flags & TTY_STARTED) ||
+	    tty->out == NULL ||
+	    tty->client->flags & CLIENT_CONTROL ||
+	    !(tty->term->flags & TERM_VT100LIKE) ||
+	    tty->flags & (TTY_WINSZQUERY|TTY_WINSZPIXELS))
+		return;
+	log_debug("%s: querying terminal size", tty->client->name);
+	tty_send_size_query(tty, 1);
+}
+
+void
 tty_set_progress_bar(struct tty *tty, struct progress_bar *pb)
 {
 	if (tty_term_has(tty->term, TTYC_SPB))
 		tty_putcode_ii(tty, TTYC_SPB, pb->state, pb->progress);
+}
+
+void
+tty_set_program_status(struct tty *tty, const struct window_pane *wp)
+{
+	struct client	*c = tty->client;
+	char		*frame, *encoded = NULL;
+	size_t		 len, size;
+
+	if (!(tty->flags & TTY_STARTED) ||
+	    c->session == NULL ||
+	    (c->flags & (CLIENT_CONTROL|CLIENT_UNATTACHEDFLAGS)))
+		return;
+	if (tty->flags & TTY_BLOCK)
+		return;
+	if (~tty->term->flags & TERM_PROGRAMSTATUS)
+		return;
+
+	if (wp == NULL || wp->program_state == NULL)
+		frame = xstrdup("\033]7501;state=clear\033\\");
+	else {
+		if (wp->program_message != NULL) {
+			len = strlen(wp->program_message);
+			size = 4 * ((len + 2) / 3) + 1; /* storage for base64 */
+			encoded = xmalloc(size);
+			b64_ntop(wp->program_message, len, encoded, size);
+		}
+		xasprintf(&frame, "\033]7501;state=%s%s%s%s%s\033\\",
+		    wp->program_state,
+		    wp->program_name == NULL ? "" : ":app=",
+		    wp->program_name == NULL ? "" : wp->program_name,
+		    wp->program_message == NULL ? "" : ":msg=",
+		    wp->program_message == NULL ? "" : encoded);
+		free(encoded);
+	}
+	if (tty->program_status_last == NULL ||
+	    strcmp(tty->program_status_last, frame) != 0) {
+		tty_puts(tty, frame);
+		free(tty->program_status_last);
+		tty->program_status_last = frame;
+		frame = NULL;
+	}
+	free(frame);
 }
