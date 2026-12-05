@@ -8,7 +8,11 @@ and with the cursor hidden or not blinking that does not come.
     python3 gym/refs/kitty_gfx.py --tmux TMUX [SCENARIO...]
 
 Prints a markdown table: "same", or how many pixels differ and where, with
-the reason for a known difference; fails on one not known.
+the reason for a known difference; fails on one not known. kitty smooths an
+image it stretches; tmux may scale the pixels itself and send them at the
+drawn size, with sharp edges. A difference only within 4 pixels of an edge
+(colours thresholded at 64) is "same at cell level"; an image a cell or more
+out of place is not.
 Needs xvfb-run, xdotool, python3-pil and kitty ($JUDGES/kitty/bin/kitty).
 """
 
@@ -102,8 +106,9 @@ SCENARIOS = {
                      '\x1b[39m'],
 }
 
-# Known differences: tmux shows images with Unicode placeholders, which fit an
-# image to whole cells with its shape kept.
+# Known differences. Some are of the fork's earlier Kitty code, which showed
+# images with Unicode placeholders, fitting an image to whole cells with its
+# shape kept; some of upstream's, which the fork now uses.
 KNOWN = {
     'native-size': 'kitty draws the image at its own pixel size',
     'png': 'kitty draws the image at its own pixel size',
@@ -112,6 +117,9 @@ KNOWN = {
     'bottom-scrolls': 'kitty stretches the image to c and r',
     'right-edge': 'kitty stretches the image to c and r',
     'cursor-stays': 'text written over an image removes that part of it',
+    'query-bad-format': 'tmux replies with the error code only',
+    'reply-put': 'tmux replies with the error code only',
+    'placeholders': 'tmux refuses Unicode placeholders (U=1): ejc3/tmux#54',
 }
 
 PROGRAM = r'''
@@ -193,6 +201,24 @@ def shot(cmd, png_path, tmp):
         k.wait()
 
 
+def edge_diff(ia, ib, r=4):
+    """Pixels that differ more than r pixels from any edge: each colour
+    thresholded at 64, a pixel counts if nothing within r of it in the other
+    image has its value."""
+    from PIL import ImageChops, ImageFilter
+    ma = ia.point(lambda v: 255 if v >= 64 else 0)
+    mb = ib.point(lambda v: 255 if v >= 64 else 0)
+    n, box = 0, None
+    for x, y in ((ma, mb), (mb, ma)):
+        hi = y.filter(ImageFilter.MaxFilter(2 * r + 1))
+        lo = y.filter(ImageFilter.MinFilter(2 * r + 1))
+        d = ImageChops.lighter(ImageChops.subtract(x, hi),
+                               ImageChops.subtract(lo, x))
+        n += sum(1 for p in d.getdata() if p != (0, 0, 0))
+        box = box or d.getbbox()
+    return n, box
+
+
 def compare(a, b):
     from PIL import Image, ImageChops
     ia, ib = Image.open(a).convert('RGB'), Image.open(b).convert('RGB')
@@ -201,6 +227,8 @@ def compare(a, b):
     if box is None:
         return 'same'
     n = sum(1 for p in diff.getdata() if p != (0, 0, 0))
+    if edge_diff(ia, ib)[0] == 0:
+        return f'same at cell level ({n} edge pixels differ)'
     return f'{n} pixels differ in {box}'
 
 
@@ -233,7 +261,7 @@ def main():
             f'{tmux} -S {sock} -f {conf} new "{run}"', pt, tmp)
         subprocess.run([tmux, '-S', sock, 'kill-server'], capture_output=True)
         result = err or compare(pd, pt)
-        if result == 'same':
+        if result.startswith('same'):
             same += 1
         elif name in KNOWN:
             result += f' (known: {KNOWN[name]})'
