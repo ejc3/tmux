@@ -302,8 +302,10 @@ forward_sequence(struct tty *tty, const u_char *s, size_t n,
 		}
 		goto write;
 	case '_':					/* APC */
-		if (n > 4 && s[2] == 'G' && s[4] == '=')
+#ifdef ENABLE_IMAGES
+		if (n > 5 && s[2] == 'G')	/* as input_exit_apc */
 			return;			/* tmux has the images */
+#endif
 		goto write;
 	case 'P':					/* DCS */
 		if (n > 3 && (s[2] == '$' || s[2] == '+'))	/* DECRQSS, XTGETTCAP */
@@ -530,7 +532,8 @@ forward_eligible(struct client *c, struct window_pane *wp)
 		return (0);
 	if (c->prompt != NULL || c->message_string != NULL)
 		return (0);
-	if (status_line_size(c) != 0 || !TAILQ_EMPTY(&wp->modes))
+	if (status_line_size(c) != 0 || status_side_size(c) != 0 ||
+	    !TAILQ_EMPTY(&wp->modes))
 		return (0);
 	if (wp->xoff != 0 || wp->yoff != 0 || wp->sx != c->tty.sx ||
 	    wp->sy != c->tty.sy)

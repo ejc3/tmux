@@ -32,6 +32,8 @@ static void	screen_write_collect_redraw(struct screen_write_ctx *, u_int,
 		    u_int, u_int, u_int);
 static void	screen_write_collect_insert_clear(struct screen_write_ctx *,
 		    u_int, u_int, u_int, u_int);
+static void	screen_write_insert_clears(struct screen_write_ctx *, u_int,
+		    u_int);
 static void	screen_write_collect_clear(struct screen_write_ctx *, u_int,
 		    u_int);
 static void	screen_write_collect_scroll_up(struct screen_write_ctx *, u_int);
@@ -2017,7 +2019,7 @@ screen_write_clearendofline(struct screen_write_ctx *ctx, u_int bg)
 {
 	struct screen			*s = ctx->s;
 	struct grid_line		*gl;
-	u_int				 sx = screen_size_x(s);
+	u_int				 sx = screen_size_x(s), x, end;
 	struct screen_write_citem	*ci = ctx->item;
 
 	if (s->cx == 0) {
@@ -2043,6 +2045,13 @@ screen_write_clearendofline(struct screen_write_ctx *ctx, u_int bg)
 	image_redraw_area(ctx, s->cx, s->cy, sx - s->cx, 1);
 #endif
 
+	/*
+	 * A character split at the cursor becomes spaces (with its own
+	 * background): those before the cursor are drawn again as well.
+	 */
+	x = s->cx;
+	if (grid_view_splits(s->grid, s->cx, s->cy))
+		grid_view_get_extent(s->grid, s->cx, s->cy, &x, &end);
 	screen_write_clear_padding(ctx, s->cx);
 	screen_write_clear(s, s->cx, s->cy, sx - s->cx, 1, bg);
 
@@ -2051,6 +2060,8 @@ screen_write_clearendofline(struct screen_write_ctx *ctx, u_int bg)
 	ci->type = CLEAR;
 	ci->bg = bg;
 	screen_write_collect_insert(ctx, ci, s->cy);
+	if (x < s->cx)
+		screen_write_insert_clears(ctx, x, s->cx - x);
 }
 
 /* Clear to start of line from cursor. */
@@ -2058,7 +2069,7 @@ void
 screen_write_clearstartofline(struct screen_write_ctx *ctx, u_int bg)
 {
 	struct screen			 *s = ctx->s;
-	u_int				 sx = screen_size_x(s);
+	u_int				 sx = screen_size_x(s), start, end;
 	struct screen_write_citem	*ci = ctx->item;
 
 	if (s->cx >= sx - 1) {
@@ -2070,6 +2081,13 @@ screen_write_clearstartofline(struct screen_write_ctx *ctx, u_int bg)
 	image_redraw_area(ctx, 0, s->cy, s->cx + 1, 1);
 #endif
 
+	/*
+	 * A character split after the cursor becomes spaces (with its own
+	 * background): those after the cursor are drawn again as well.
+	 */
+	end = s->cx + 1;
+	if (grid_view_splits(s->grid, s->cx + 1, s->cy))
+		grid_view_get_extent(s->grid, s->cx + 1, s->cy, &start, &end);
 	screen_write_clear_padding(ctx, s->cx + 1);
 	screen_write_clear(s, 0, s->cy, s->cx + 1, 1, bg);
 
@@ -2078,6 +2096,8 @@ screen_write_clearstartofline(struct screen_write_ctx *ctx, u_int bg)
 	ci->type = CLEAR;
 	ci->bg = bg;
 	screen_write_collect_insert(ctx, ci, s->cy);
+	if (end > s->cx + 1)
+		screen_write_insert_clears(ctx, s->cx + 1, end - (s->cx + 1));
 }
 
 /* Move cursor to px,py. */
@@ -3219,6 +3239,8 @@ screen_write_collect_end(struct screen_write_ctx *ctx)
 			}
 		}
 		ex = bx + gc.data.width;
+		if (ex > screen_size_x(s))	/* overhangs (a narrower pane) */
+			ex = screen_size_x(s);
 		screen_write_clear_padding(ctx, px);
 		if (~gc.flags & GRID_FLAG_TAB) {
 			if (bx < start)

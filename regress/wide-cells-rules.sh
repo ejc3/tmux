@@ -160,6 +160,55 @@ for coa in on off; do
 	$OUTER kill-server
 done
 
+# An erase from inside a sized character (EL 0) or to inside it (EL 1) clears
+# all of it on a terminal without text sizing too: tmux cleared it in its grid
+# but drew only the erased range, and the terminal kept the X.
+for el in K:ab 1K:'     cd'; do
+	$TMUX kill-server 2>/dev/null
+	N=$((N + 1))
+	TMUX="$TEST_TMUX -Ltest$$-$N -f/dev/null"
+	OUTER="$TEST_TMUX -Ltest$$-o$N -f/dev/null"
+	$TMUX new -d -x 10 -y 3 \
+	    "stty -echo; printf 'ab\\033]66;w=3;X\\007cd\\033]7;one\\007'; read x; printf '\\033[1;4H\\033[${el%%:*}\\033]7;done\\007'; exec cat" \; \
+	    set -g status off \; set -g forward-output off || exit 1
+	wait_is "$TMUX display -p '#{pane_path}'" one
+	$OUTER new -d -x 10 -y 3 "unset TMUX; exec $TMUX attach" \; \
+	    set -g status off || exit 1
+	wait_is "[ -n \"\$($TMUX lsc -F '#{client_termtype}')\" ] && echo yes" yes
+	wait_is "$OUTER capturep -p | grep -c cd" 1
+	$TMUX send -l x \; send Enter
+	wait_is "$TMUX display -p '#{pane_path}'" done
+	$TMUX display -p x >/dev/null
+	want=${el#*:}
+	wait_is "$OUTER capturep -p | head -1 | sed 's/ *\$//'" "$want" ||
+		fail "EL ${el%%:*} in a sized character: '$($OUTER capturep -p | head -1)'"
+	$OUTER kill-server
+done
+
+# A sized character overhanging a pane made narrower than it, then written
+# over: what is cleared of it stays inside the pane. tmux cleared to its end,
+# over the border and the pane next to it.
+$TMUX kill-server 2>/dev/null
+N=$((N + 1))
+TMUX="$TEST_TMUX -Ltest$$-$N -f/dev/null"
+OUTER="$TEST_TMUX -Ltest$$-o$N -f/dev/null"
+$TMUX new -d -x 20 -y 4 \
+    "stty -echo; printf '\\033]66;w=4;X\\007\\033]7;one\\007'; read x; printf '\\033[1;1Ha\\033]7;done\\007'; exec cat" \; \
+    set -g status off \; set -g forward-output off \; \
+    splitw -h -d "printf QQQQQQQQQQ; exec cat" || exit 1
+wait_is "$TMUX display -p -t .0 '#{pane_path}'" one
+$OUTER new -d -x 20 -y 4 "unset TMUX; exec $TMUX attach" \; \
+    set -g status off || exit 1
+wait_is "[ -n \"\$($TMUX lsc -F '#{client_termtype}')\" ] && echo yes" yes
+$TMUX resizep -t .0 -x 2 || exit 1
+wait_is "$OUTER capturep -p | head -1 | grep -c '^  .QQQQQQQQQQ'" 1
+$TMUX send -t .0 -l x \; send -t .0 Enter
+wait_is "$TMUX display -p -t .0 '#{pane_path}'" done
+$TMUX display -p x >/dev/null
+wait_is "$OUTER capturep -p | head -1 | grep -c '^a .QQQQQQQQQQ'" 1 ||
+	fail "overhang written over: '$($OUTER capturep -p | head -1)'"
+$OUTER kill-server
+
 # A skin tone or regional indicator that makes a character in the last
 # column wide moves it to the next line, with nothing outside the line; a
 # narrower reflow keeps it there.

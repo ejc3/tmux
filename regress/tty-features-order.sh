@@ -3,8 +3,9 @@
 # tmux -T sends the features named as a mask of their places in
 # tty_features[], so a client and a server of different builds agree only if
 # every feature keeps its place: upstream's come first in upstream's order,
-# and features added since go after them. The mask is 64 bits in tmux, and
-# tmux -T sends the first 32 (an int, as servers expect).
+# and features added since go after them. The mask is 64 bits in tmux; tmux
+# -T sends an int, as every server takes, unless a feature past the first 32
+# is given (terminal-features-T.sh).
 
 PATH=/bin:/usr/bin
 

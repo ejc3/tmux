@@ -3395,6 +3395,12 @@ input_exit_apc(struct input_ctx *ictx)
 	if (wp != NULL && len > 1 && buf[0] == 'G') {
 		kitty_parse_input(ictx, wp, sctx, ictx->cell.cell.bg,
 		    &ictx->kitty_state, buf, len);
+
+		/*
+		 * Forwarding leaves the command out (tmux has the images), so
+		 * the pane is drawn from its grid again where it was forwarded.
+		 */
+		forward_stop_pane(wp);
 		return;
 	}
 #endif

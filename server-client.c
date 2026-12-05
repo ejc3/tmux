@@ -3884,6 +3884,7 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 	const char	*data, *home;
 	size_t		 datalen;
 	int		 flags, feat;
+	uint64_t	 feat64;
 	uint64_t	 longflags;
 	char		*name;
 
@@ -3895,12 +3896,17 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 
 	switch (imsg->hdr.type)	{
 	case MSG_IDENTIFY_FEATURES:
-		if (datalen != sizeof feat)
+		/* An int, or all 64 bits from a client with later features. */
+		if (datalen == sizeof feat) {
+			memcpy(&feat, data, sizeof feat);
+			feat64 = (u_int)feat;
+		} else if (datalen == sizeof feat64)
+			memcpy(&feat64, data, sizeof feat64);
+		else
 			return (-1);
-		memcpy(&feat, data, sizeof feat);
-		c->term_features |= (u_int)feat;
+		c->term_features |= feat64;
 		log_debug("client %p IDENTIFY_FEATURES %s", c,
-		    tty_get_features((u_int)feat));
+		    tty_get_features(feat64));
 		break;
 	case MSG_IDENTIFY_FLAGS:
 		if (datalen != sizeof flags)

@@ -2175,6 +2175,8 @@ grid_trim_overhang(struct grid *gd, u_int py)
 		if (~gc.flags & GRID_FLAG_PADDING)
 			break;
 	}
+	if (gl->extdsize != 0)
+		gl->flags |= GRID_LINE_NEEDS_COMPACT;
 	if (end >= gl->cellused) {
 		gl->cellsize = gd->sx;
 		if (gl->cellused > gd->sx)

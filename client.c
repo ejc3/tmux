@@ -461,9 +461,18 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
 
 	proc_send(client_peer, MSG_IDENTIFY_TERM, -1, termname,
 	    strlen(termname) + 1);
-	/* An int, as servers expect: the first 32 features (TTY_FEATURE_BIT). */
-	wire = (int)(u_int)feat;
-	proc_send(client_peer, MSG_IDENTIFY_FEATURES, -1, &wire, sizeof wire);
+	/*
+	 * An int, as every server takes, unless a feature past the first 32
+	 * (TTY_FEATURE_BIT) is given: then all 64 bits, which this server
+	 * takes too.
+	 */
+	if ((feat >> 32) == 0) {
+		wire = (int)(u_int)feat;
+		proc_send(client_peer, MSG_IDENTIFY_FEATURES, -1, &wire,
+		    sizeof wire);
+	} else
+		proc_send(client_peer, MSG_IDENTIFY_FEATURES, -1, &feat,
+		    sizeof feat);
 
 	proc_send(client_peer, MSG_IDENTIFY_TTYNAME, -1, ttynam,
 	    strlen(ttynam) + 1);

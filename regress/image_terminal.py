@@ -88,7 +88,10 @@ class Terminal:
         width = 2 if unicodedata.east_asian_width(char) in 'WF' else 1
         if self.x >= self.sx:
             self.x = 0
-            self.y += 1
+            if self.y == self.bottom:
+                self.scroll(self.top, self.bottom, 1)
+            else:
+                self.y += 1
         self.erase(self.x, self.y, width, 1)
         self.cells[self.x, self.y] = (char, self.fg, self.bg, self.bold)
         self.x += width

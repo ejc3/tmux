@@ -261,7 +261,8 @@ tty_block_start(struct tty *tty)
 	size_t		 size = EVBUFFER_LENGTH(tty->out);
 	struct timeval	 tv = { .tv_usec = TTY_BLOCK_INTERVAL };
 
-	tty->flags |= TTY_BLOCK;
+	/* The timer now ends the block, not a grace period. */
+	tty->flags = (tty->flags & ~TTY_GRACE)|TTY_BLOCK;
 
 	log_debug("%s: can't keep up, %zu discarded", c->name, size);
 
