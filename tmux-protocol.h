@@ -40,6 +40,14 @@ enum msgtype {
 	MSG_IDENTIFY_LONGFLAGS,
 	MSG_IDENTIFY_TERMINFO,
 
+	/*
+	 * This fork: all 64 feature bits, sent after MSG_IDENTIFY_FEATURES
+	 * when a feature past the first 32 is given. Servers without it ignore
+	 * it (no default case), so it needs no protocol version. Numbered at
+	 * the end of the block, away from those upstream adds.
+	 */
+	MSG_IDENTIFY_FEATURES64 = 199,
+
 	MSG_COMMAND = 200,
 	MSG_DETACH,
 	MSG_DETACHKILL,

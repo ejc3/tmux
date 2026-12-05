@@ -3669,6 +3669,7 @@ server_client_dispatch(struct imsg *imsg, void *arg)
 	case MSG_IDENTIFY_CWD:
 	case MSG_IDENTIFY_ENVIRON:
 	case MSG_IDENTIFY_FEATURES:
+	case MSG_IDENTIFY_FEATURES64:
 	case MSG_IDENTIFY_FLAGS:
 	case MSG_IDENTIFY_LONGFLAGS:
 	case MSG_IDENTIFY_STDIN:
@@ -3896,16 +3897,20 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 
 	switch (imsg->hdr.type)	{
 	case MSG_IDENTIFY_FEATURES:
-		/* An int, or all 64 bits from a client with later features. */
-		if (datalen == sizeof feat) {
-			memcpy(&feat, data, sizeof feat);
-			feat64 = (u_int)feat;
-		} else if (datalen == sizeof feat64)
-			memcpy(&feat64, data, sizeof feat64);
-		else
+		if (datalen != sizeof feat)
 			return (-1);
-		c->term_features |= feat64;
+		memcpy(&feat, data, sizeof feat);
+		c->term_features |= (u_int)feat;
 		log_debug("client %p IDENTIFY_FEATURES %s", c,
+		    tty_get_features((u_int)feat));
+		break;
+	case MSG_IDENTIFY_FEATURES64:
+		/* Any other size is not this message: ignore it. */
+		if (datalen != sizeof feat64)
+			break;
+		memcpy(&feat64, data, sizeof feat64);
+		c->term_features |= feat64;
+		log_debug("client %p IDENTIFY_FEATURES64 %s", c,
 		    tty_get_features(feat64));
 		break;
 	case MSG_IDENTIFY_FLAGS:

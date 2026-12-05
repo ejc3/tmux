@@ -162,14 +162,14 @@ done
 
 # An erase from inside a sized character (EL 0) or to inside it (EL 1) clears
 # all of it on a terminal without text sizing too: tmux cleared it in its grid
-# but drew only the erased range, and the terminal kept the X.
+# but drew only the erased range, and the terminal kept XYZ or part of it.
 for el in K:ab 1K:'     cd'; do
 	$TMUX kill-server 2>/dev/null
 	N=$((N + 1))
 	TMUX="$TEST_TMUX -Ltest$$-$N -f/dev/null"
 	OUTER="$TEST_TMUX -Ltest$$-o$N -f/dev/null"
 	$TMUX new -d -x 10 -y 3 \
-	    "stty -echo; printf 'ab\\033]66;w=3;X\\007cd\\033]7;one\\007'; read x; printf '\\033[1;4H\\033[${el%%:*}\\033]7;done\\007'; exec cat" \; \
+	    "stty -echo; printf 'ab\\033]66;w=3;XYZ\\007cd\\033]7;one\\007'; read x; printf '\\033[1;4H\\033[${el%%:*}\\033]7;done\\007'; exec cat" \; \
 	    set -g status off \; set -g forward-output off || exit 1
 	wait_is "$TMUX display -p '#{pane_path}'" one
 	$OUTER new -d -x 10 -y 3 "unset TMUX; exec $TMUX attach" \; \

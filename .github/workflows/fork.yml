@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y autoconf automake bison build-essential \
-            libevent-dev libncurses-dev pkg-config
+            libevent-dev libncurses-dev libpng-dev pkg-config
       - name: base
         run: |
           git fetch -q https://github.com/tmux/tmux.git master
@@ -69,7 +69,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y autoconf automake bison build-essential \
-            libevent-dev libncurses-dev pkg-config
+            libevent-dev libncurses-dev libpng-dev pkg-config
       - name: check
         run: |
           sh .github/fork/redgreen.sh \
@@ -97,7 +97,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y autoconf automake bison build-essential \
-            libevent-dev libncurses-dev pkg-config libvterm-dev xvfb xterm \
+            libevent-dev libncurses-dev libpng-dev pkg-config libvterm-dev xvfb xterm \
             python3-gi gir1.2-vte-2.91 gir1.2-gtk-3.0 cargo curl xz-utils \
             libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libxcursor1 \
             libfontconfig1 dbus-x11 xdotool python3-pil

@@ -3372,7 +3372,8 @@ void		 tty_parse_client_features(struct client *, const char *,
 		     const char *);
 /*
  * Features are a mask of their places in tty_features. tmux -T sends the first
- * 32 (MSG_IDENTIFY_FEATURES is an int); later ones are known only to the server.
+ * 32 as MSG_IDENTIFY_FEATURES (an int) and, when a later one is given, all 64
+ * as MSG_IDENTIFY_FEATURES64, which servers without it ignore.
  */
 #define TTY_FEATURE_BIT(i) ((uint64_t)1 << (i))
 void		 tty_parse_features(const char *, const char *, uint64_t *,

@@ -1,7 +1,9 @@
 #!/bin/sh
 
 # Features given with tmux -T reach the server, those after the first 32 in
-# tty_features (textsize) as well: the client sent an int, which dropped them.
+# tty_features (textsize) as well: the client sent only an int, which dropped
+# them. They go in a separate message, so a server without it still takes the
+# client (checked by hand against older builds: the regress suite has one).
 
 PATH=/bin:/usr/bin
 TERM=screen
