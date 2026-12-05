@@ -3849,8 +3849,6 @@ server_client_dispatch_command(struct client *c, struct imsg *imsg)
 		switch (pr->status) {
 		case CMD_PARSE_ERROR:
 			cause = pr->error;
-			args_free_values(values, argc);
-			free(values);
 			goto error;
 		case CMD_PARSE_SUCCESS:
 			break;
@@ -3900,9 +3898,9 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
 		if (datalen != sizeof feat)
 			return (-1);
 		memcpy(&feat, data, sizeof feat);
-		c->term_features |= feat;
+		c->term_features |= (u_int)feat;
 		log_debug("client %p IDENTIFY_FEATURES %s", c,
-		    tty_get_features(feat));
+		    tty_get_features((u_int)feat));
 		break;
 	case MSG_IDENTIFY_FLAGS:
 		if (datalen != sizeof flags)

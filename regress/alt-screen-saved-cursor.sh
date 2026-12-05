@@ -50,12 +50,13 @@ check() {
 $TMUX new -d -x 10 -y 5 'sleep 1000' || exit 1
 $TMUX set -g window-size manual || exit 1
 
-# Outside the alternate screen (47l): the cursor after a full line goes to
-# the last column, as with no 47l. Unchanged.
+# Outside the alternate screen (47l): 1049l restores the cursor 1049h saved,
+# with its pending wrap (DECSC saves the wrap flag, and xterm restores it), so
+# X goes to the next line. Upstream's tmux puts it in the last column.
 run "printf 'abcdefghij\\033[?1049h\\033[?47l\\033[?1049lX\\033]7;done\\007'" 10 5
 if wait_path done "1049l outside the alternate screen"; then
 	check "1049l outside the alternate screen" \
-	    "$($TMUX capture-pane -p | head -1)" abcdefghiX
+	    "$($TMUX capture-pane -p | head -2 | tr -d '\n')" abcdefghijX
 fi
 
 # A full line, 1049h, a wider screen, 1049l: the cursor is after the line's

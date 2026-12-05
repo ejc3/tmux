@@ -5,8 +5,8 @@
 # for what is supported (p=?), with its identifier naming the pane (one
 # without is given one, notify-routing.sh); the OSC 9;4 progress bar and other
 # ConEmu commands (9;9 with the directory, 9;12) are not notifications. 9;9
-# sets the pane's path, as OSC 7 does, when the directory is one tmux can use
-# (absolute, quoted or not; not C:\...) and OSC 7 is not giving the path. An
+# sets the pane's path, as a file:// URI with this host as OSC 7 gives it, when
+# the directory is absolute (quoted or not; not C:\...). An
 # outer tmux pane stands in for the terminal; what the inner client sends is
 # recorded with pipe-pane.
 
@@ -79,12 +79,12 @@ for mode in on off; do
 	[ "$(count '\033]9;9')" = 0 ] && [ "$(count '\033]9;12')" = 0 ] ||
 	    { echo "forward-output $mode: ConEmu command sent"; exit 1; }
 	[ "$(count '\033]9;4')" -le 1 ] || { echo "forward-output $mode: progress repeated"; exit 1; }
-	[ "$path" = '/tmp/a b' ] ||
+	case "$path" in file://*/tmp/a%20b) ;; *) false ;; esac ||
 	    { echo "forward-output $mode: 9;9 left the pane's path '$path'"; exit 1; }
 done
 
-# 9;9 unquoted; then, once OSC 7 gives the path, 9;9 leaves it. The title,
-# set last, shows when all of it has been read.
+# 9;9 unquoted; then 9;9 after OSC 7, which it replaces. The title, set last,
+# shows when all of it has been read.
 path_after() {
 	$INNER new -d -x 80 -y 24 "printf '$1\\033]2;read\\033\\\\'; exec sleep 1000" ||
 	    exit 1
@@ -95,10 +95,11 @@ path_after() {
 	wait_for "$INNER ls 2>&1 | grep -qE 'no server running|No such file'" 100
 }
 p=$(path_after '\033]9;9;/tmp/plain\007')
-[ "$p" = /tmp/plain ] || { echo "unquoted 9;9 left the path '$p'"; exit 1; }
+case "$p" in file://*/tmp/plain) ;; *) false ;; esac || { echo "unquoted 9;9 left the path '$p'"; exit 1; }
 p=$(path_after '\033]7;file://host/dir\007\033]9;9;/tmp/other\007')
-[ "$p" = file://host/dir ] || { echo "9;9 after OSC 7 left the path '$p'"; exit 1; }
+case "$p" in file://*/tmp/other) ;; *) false ;; esac ||
+    { echo "9;9 after OSC 7 left the path '$p'"; exit 1; }
 # A directory with :// in it is still a directory, which the next replaces.
 p=$(path_after '\033]9;9;/odd/a://b\007\033]9;9;/tmp/next\007')
-[ "$p" = /tmp/next ] || { echo "9;9 after a directory with :// left '$p'"; exit 1; }
+case "$p" in file://*/tmp/next) ;; *) false ;; esac || { echo "9;9 after a directory with :// left '$p'"; exit 1; }
 exit 0

@@ -1,7 +1,8 @@
 #!/bin/sh
 
-# An APC string sets the pane title (as in screen), but a kitty graphics
-# command (G, then key=value pairs and a payload) is not a title.
+# An APC string sets the pane title (as in screen), but one starting with G
+# goes to the kitty graphics code (with images built in, as here) and is not a
+# title.
 
 PATH=/bin:/usr/bin
 TERM=screen
@@ -47,6 +48,7 @@ check() {
 check 'Ga=T,f=100;iVBORw0KGgo=' start
 check 'Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA' start
 check 'Ga=d' start
-check 'Gvim' Gvim
+check 'Gvim' start
+check 'vim' vim
 check 'hello' hello
 exit 0

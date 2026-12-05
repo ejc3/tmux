@@ -1952,7 +1952,7 @@ struct tty_term_rgb {
 struct tty_term {
 	char			*name;
 	struct tty		*tty;
-	int			 applied_features;
+	uint64_t		 applied_features;
 	enum tty_code_code	 italics;
 	u_int			 separate_reset;
 
@@ -2542,8 +2542,8 @@ struct client {
 	struct progress_bar	 progress_bar;
 
 	char			*term_name;
-	int			 term_features;
-	int		 	 term_nofeatures;
+	uint64_t		 term_features;
+	uint64_t	 	 term_nofeatures;
 	char			*term_type;
 	char			*pointer;	/* shape set, or NULL */
 
@@ -3370,8 +3370,14 @@ const char	*tty_term_describe(struct tty_term *, enum tty_code_code);
 /* tty-features.c */
 void		 tty_parse_client_features(struct client *, const char *,
 		     const char *);
-void		 tty_parse_features(const char *, const char *, int *, int *);
-const char	*tty_get_features(int);
+/*
+ * Features are a mask of their places in tty_features. tmux -T sends the first
+ * 32 (MSG_IDENTIFY_FEATURES is an int); later ones are known only to the server.
+ */
+#define TTY_FEATURE_BIT(i) ((uint64_t)1 << (i))
+void		 tty_parse_features(const char *, const char *, uint64_t *,
+		     uint64_t *);
+const char	*tty_get_features(uint64_t);
 int		 tty_feature_present(struct tty_term *, const char *);
 int		 tty_apply_features(struct tty_term *);
 void		 tty_default_features(struct client *, const char *, u_int);
@@ -3569,7 +3575,7 @@ void	cmd_wait_for_client_lost(struct client *);
 void	cmd_wait_for_flush(void);
 
 /* client.c */
-int	client_main(struct event_base *, int, char **, uint64_t, int);
+int	client_main(struct event_base *, int, char **, uint64_t, uint64_t);
 
 /* key-bindings.c */
 struct key_table *key_bindings_get_table(const char *, int);

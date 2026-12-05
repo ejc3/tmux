@@ -3,14 +3,15 @@
 # tmux -T sends the features named as a mask of their places in
 # tty_features[], so a client and a server of different builds agree only if
 # every feature keeps its place: upstream's come first in upstream's order,
-# and features added since go after them. The mask is an int, so there can be
-# at most 31.
+# and features added since go after them. The mask is 64 bits in tmux, and
+# tmux -T sends the first 32 (an int, as servers expect).
 
 PATH=/bin:/usr/bin
 
-UPSTREAM='256 appesc bpaste ccolour clipboard hyperlinks cstyle extkeys focus
-ignorefkeys margins mouse osc7 overline progressbar rectfill rgb sixel
-strikethrough sync title usstyle utf8'
+UPSTREAM='256 appesc bpaste ccolour clipboard cstyle ecmasgr extkeys focus
+hyperlinks ignorefkeys imagescroll kittygraphics margins mouse osc7 overline
+programstatus pointer progressbar rectfill rgb sixel strikethrough sync title
+usstyle utf8'
 
 SRC=$(dirname "$0")/../tty-features.c
 [ -f "$SRC" ] || { echo "no $SRC"; exit 1; }
@@ -25,8 +26,8 @@ if [ "$have" != "$want" ]; then
 	exit_status=1
 fi
 n=$(echo $ALL | wc -w)
-if [ "$n" -gt 31 ]; then
-	echo "FAIL: $n features do not fit the int tmux -T sends"
+if [ "$n" -gt 64 ]; then
+	echo "FAIL: $n features do not fit the mask (TTY_FEATURE_BIT)"
 	exit_status=1
 fi
 exit $exit_status

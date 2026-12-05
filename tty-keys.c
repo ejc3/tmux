@@ -1582,7 +1582,7 @@ tty_keys_program_status(struct tty *tty, const char *buf, size_t len,
 	struct client		*c = tty->client;
 	static const char	 prefix[] = "\033]7501;?";
 	size_t			 i, end, limit;
-	int			 features = c->term_features;
+	uint64_t		 features = c->term_features;
 
 	*size = 0;
 	for (i = 0; i < sizeof prefix - 1; i++) {
@@ -1988,8 +1988,6 @@ tty_keys_extended_device_attributes(struct tty *tty, const char *buf,
 		tty_default_features(c, "ghostty", 0);
 	else if (strncmp(tmp, "Rio ", 4) == 0)
 		tty_default_features(c, "Rio", 0);
-	else if (strncmp(tmp, "kitty(", 6) == 0)
-		tty_default_features(c, "kitty", 0);
 	log_debug("%s: received extended DA %.*s", c->name, (int)*size, buf);
 
 	/*

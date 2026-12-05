@@ -396,10 +396,6 @@ recalculate_size(struct window *w, int now)
 	 * window_resize keeps them). If the window has already got a resize
 	 * scheduled, then use the new size; otherwise the old.
 	 */
-	if (xpixel == 0)
-		xpixel = DEFAULT_XPIXEL;
-	if (ypixel == 0)
-		ypixel = DEFAULT_YPIXEL;
 	if (w->flags & WINDOW_RESIZE) {
 		if (!now &&
 		    changed &&
